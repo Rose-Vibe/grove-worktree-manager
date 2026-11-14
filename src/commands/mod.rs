@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use clap::CommandFactory;
 
 use crate::cli::{Cli, Command, HookCommand, RepoCommand, WorktreeCommand};
+use crate::config::MergeMode;
 use crate::discover::Context;
 
 pub fn run(cli: &Cli) -> Result<()> {
@@ -59,7 +60,30 @@ pub fn run(cli: &Cli) -> Result<()> {
                     *dry_run,
                     *no_hooks,
                 ),
-                WorktreeCommand::Merge { .. } => not_yet("wt merge"),
+                WorktreeCommand::Merge {
+                    name,
+                    merge,
+                    ff_only,
+                    keep,
+                    into,
+                    dry_run,
+                    no_hooks,
+                } => wt::merge(
+                    &ctx,
+                    g,
+                    &wt::MergeRequest {
+                        name: name.as_deref(),
+                        mode: match (*merge, *ff_only) {
+                            (true, _) => Some(MergeMode::Merge),
+                            (_, true) => Some(MergeMode::FfOnly),
+                            _ => None,
+                        },
+                        keep: *keep,
+                        into: into.as_deref(),
+                        dry_run: *dry_run,
+                        no_hooks: *no_hooks,
+                    },
+                ),
                 WorktreeCommand::Prune {
                     disposition,
                     min_age,
