@@ -479,7 +479,10 @@ pub fn merge(ctx: &Context, global: &GlobalArgs, req: &MergeRequest) -> Result<(
     };
 
     let remove_after = !req.keep && settings.merge.remove;
-    let opts = RemoveOptions::single(Disposition::None, req.no_hooks);
+    let opts = RemoveOptions {
+        merged_into: Some(into.clone()),
+        ..RemoveOptions::single(Disposition::None, req.no_hooks)
+    };
     if remove_after
         && let Some((_, a)) = remove::assess(repo, &wt.path, &opts)?
         && a.verdict != Verdict::Remove

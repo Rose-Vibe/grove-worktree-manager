@@ -113,6 +113,7 @@ fn options(disposition: Disposition, no_hooks: bool, min_age: Duration) -> Remov
         no_hooks,
         stale_pids: Vec::new(),
         min_age,
+        merged_into: None,
     }
 }
 

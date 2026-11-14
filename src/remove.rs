@@ -167,6 +167,9 @@ pub struct RemoveOptions {
     pub stale_pids: Vec<u32>,
     /// Prune only.
     pub min_age: Duration,
+    /// The branch the worktree was just merged into (`wt merge`). Branch auto-delete checks
+    /// against it instead of the branch's recorded base.
+    pub merged_into: Option<String>,
 }
 
 impl RemoveOptions {
@@ -177,6 +180,7 @@ impl RemoveOptions {
             no_hooks,
             stale_pids: Vec::new(),
             min_age: Duration::ZERO,
+            merged_into: None,
         }
     }
 
@@ -686,7 +690,7 @@ fn execute(
             .with_context(|| format!("deleting {}{}", wt.path.display(), relink_hint()))?;
     }
 
-    let branch_deleted = match delete_branch(repo, state, wt) {
+    let branch_deleted = match delete_branch(repo, state, wt, opts.merged_into.as_deref()) {
         Ok(b) => b,
         Err(e) => {
             ui::warn(format!("{e:#}"));
@@ -731,7 +735,12 @@ fn delete_broken(state: &RepoState, wt: &Worktree) -> Result<()> {
 
 /// Deletes the worktree's branch when it is merged, grove created it, `auto-delete` allows it,
 /// no other worktree has it checked out, and it isn't a WIP branch.
-fn delete_branch(repo: &Repo, state: &RepoState, wt: &Worktree) -> Result<Option<String>> {
+fn delete_branch(
+    repo: &Repo,
+    state: &RepoState,
+    wt: &Worktree,
+    merged_into: Option<&str>,
+) -> Result<Option<String>> {
     let settings = repo.settings();
     let Some(branch) = wt.branch.as_deref().filter(|_| !wt.detached) else {
         return Ok(None);
@@ -755,8 +764,13 @@ fn delete_branch(repo: &Repo, state: &RepoState, wt: &Worktree) -> Result<Option
     if elsewhere {
         return Ok(None);
     }
-    let main_branch = state.main().branch.clone();
-    let merged = worktree::merged_for(&git, wt, main_branch.as_deref(), repo, Depth::Full)?;
+    let merged = match merged_into {
+        Some(into) => crate::merged::check(&git, branch, &[into.to_string()], Depth::Full)?,
+        None => {
+            let main_branch = state.main().branch.clone();
+            worktree::merged_for(&git, wt, main_branch.as_deref(), repo, Depth::Full)?
+        }
+    };
     if merged.is_none() {
         ui::info(format!("kept branch {branch} (not merged)"));
         return Ok(None);

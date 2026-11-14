@@ -172,6 +172,25 @@ fn into_flag_and_already_merged() {
 }
 
 #[test]
+fn into_other_branch_deletes_the_merged_branch() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    env.git(&main, &["branch", "release"]);
+    let wt = new_wt(&env, &repo, "feat", &[]);
+    let tip = env.commit_file(&wt, "f.txt", "f\n", "feature");
+    // feat's recorded base is main, which doesn't contain it; release does after the merge.
+    env.grove(&repo)
+        .args(["wt", "merge", "feat", "--into", "release"])
+        .assert()
+        .success()
+        .stderr(contains("deleted branch feat"));
+    assert_eq!(rev(&env, &repo, "release"), tip);
+    assert!(!wt.exists());
+    assert!(!branch_exists(&env, &repo, "feat"));
+}
+
+#[test]
 fn dry_run_changes_nothing() {
     let env = TestEnv::new();
     let repo = env.repo(&env.dir, "alpha");
