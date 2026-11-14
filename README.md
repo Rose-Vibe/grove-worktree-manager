@@ -216,7 +216,7 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
 
 | Condition | default | `--wip` | `--force` |
 |---|---|---|---|
-| uncommitted or untracked changes | block | WIP, remove | discard |
+| uncommitted or untracked changes (including edited skip-worktree or assume-unchanged files) | block | WIP, remove | discard |
 | in-progress merge/rebase/cherry-pick/revert/am/bisect | block | block | remove |
 | another registered worktree inside it | block | block | block |
 | a nested git repo that isn't a submodule (even if ignored) | block | block | discard |
@@ -248,6 +248,10 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
   look merged.
 - Status always counts untracked files and submodule changes, whatever `status.showUntrackedFiles`
   or `diff.ignoreSubmodules` say.
+- Status also counts edits `git status` hides: a skip-worktree or assume-unchanged file that exists
+  on disk and differs from its index entry (compared with `git hash-object`, so autocrlf and
+  `.gitattributes` filters apply). Flagged files absent from disk, e.g. outside a sparse checkout,
+  don't count. `--wip` saves these edits too; the worktree's own index keeps its flags.
 - Repair only happens while actually removing an explicit `wt rm <name>` target whose dir has no
   `.git` at all. `git worktree repair` binds whatever is in the dir, so dry runs and plans never run
   it.

@@ -1260,3 +1260,95 @@ fn repo_prune_across_root() {
     assert_gone(&env, &beta, &b);
     assert!(keep.exists());
 }
+
+/// A worktree whose committed `config.json` is flagged with `flag` and then edited.
+fn hidden_edit(env: &TestEnv, repo: &Path, name: &str, flag: &str) -> PathBuf {
+    let wt = new_wt(env, repo, name);
+    env.git(&wt, &["update-index", flag, "config.json"]);
+    env.write(&wt.join("config.json"), "{ \"local\": true }\n");
+    assert_eq!(env.git(&wt, &["status", "--porcelain"]), "");
+    wt
+}
+
+#[test]
+fn skip_worktree_and_assume_unchanged_edits_count_as_uncommitted() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    env.commit_file(&main, "config.json", "{}\n", "config");
+
+    let g = hidden_edit(&env, &repo, "g", "--skip-worktree");
+    env.grove(&repo)
+        .args(["wt", "rm", "g"])
+        .assert()
+        .code(4)
+        .stderr(contains("skip-worktree"))
+        .stderr(contains("config.json"));
+    env.grove(&repo)
+        .args(["wt", "rm", "g", "--dry-run"])
+        .assert()
+        .code(4);
+    let out = prune(&env, &repo, &["--yes"]);
+    assert!(g.exists(), "{}", stderr_of(&out));
+    assert_eq!(
+        fs::read_to_string(g.join("config.json")).unwrap(),
+        "{ \"local\": true }\n"
+    );
+    assert!(branch_exists(&env, &repo, "g"));
+
+    // --wip saves both kinds of hidden edit.
+    env.grove(&repo)
+        .args(["wt", "rm", "g", "--wip"])
+        .assert()
+        .success();
+    assert_gone(&env, &repo, &g);
+    assert_eq!(
+        env.git(&main, &["show", "wip/g:config.json"]),
+        "{ \"local\": true }"
+    );
+    let h = hidden_edit(&env, &repo, "h", "--assume-unchanged");
+    env.grove(&repo)
+        .args(["wt", "rm", "h", "--wip"])
+        .assert()
+        .success();
+    assert_gone(&env, &repo, &h);
+    assert_eq!(
+        env.git(&main, &["show", "wip/h:config.json"]),
+        "{ \"local\": true }"
+    );
+
+    let f = hidden_edit(&env, &repo, "f", "--skip-worktree");
+    env.grove(&repo)
+        .args(["wt", "rm", "f", "--force"])
+        .assert()
+        .success();
+    assert_gone(&env, &repo, &f);
+}
+
+#[test]
+fn unedited_or_absent_flagged_files_are_clean() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    env.commit_file(&main, "config.json", "{}\n", "config");
+    env.commit_file(&main, ".gitattributes", "*.bat text eol=crlf\n", "attrs");
+    env.commit_file(&main, "run.bat", "echo 1\n", "bat");
+    env.commit_file(&main, "notes.txt", "a\nb\n", "notes");
+    env.git(&main, &["config", "core.autocrlf", "true"]);
+
+    // Checked out with CRLF line endings (eol attribute and autocrlf): the clean filters make
+    // them match their LF index blobs.
+    let c = new_wt(&env, &repo, "c");
+    assert_eq!(fs::read(c.join("run.bat")).unwrap(), b"echo 1\r\n");
+    assert_eq!(fs::read(c.join("notes.txt")).unwrap(), b"a\r\nb\r\n");
+    env.git(
+        &c,
+        &["update-index", "--skip-worktree", "run.bat", "notes.txt"],
+    );
+    env.git(&c, &["update-index", "--assume-unchanged", "config.json"]);
+    // Absent, as outside a sparse checkout.
+    env.git(&c, &["update-index", "--skip-worktree", "README.md"]);
+    fs::remove_file(c.join("README.md")).unwrap();
+    env.grove(&repo).args(["wt", "rm", "c"]).assert().success();
+    assert_gone(&env, &repo, &c);
+}

@@ -389,9 +389,10 @@ fn require_clean(wt: &Worktree, what: &str) -> Result<()> {
     let status = worktree::read_status(&wt.path)?;
     if status.dirty > 0 {
         return Err(blocked_with(format!(
-            "{what} {} has {} uncommitted change(s); commit or stash them first",
+            "{what} {} has {} uncommitted change(s){}; commit or stash them first",
             wt.path.display(),
-            status.dirty
+            status.dirty,
+            status.hidden_note()
         )));
     }
     Ok(())

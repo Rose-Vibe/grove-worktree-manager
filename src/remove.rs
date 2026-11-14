@@ -325,19 +325,25 @@ fn classify_with(
             }
         }
         let dirty = wt.status.as_ref().map_or(0, |s| s.dirty);
+        let hidden = wt
+            .status
+            .as_ref()
+            .map_or(String::new(), |s| s.hidden_note());
         if dirty > 0 {
             match d {
                 Disposition::None => a.block(format!(
-                    "{dirty} uncommitted change(s); pass --wip to save them or --force to discard them"
+                    "{dirty} uncommitted change(s){hidden}; pass --wip to save them or --force to discard them"
                 )),
                 Disposition::Wip => {
                     a.wip = true;
                     a.note(format!(
-                        "{dirty} uncommitted change(s) saved to {} (ignored files are not saved)",
+                        "{dirty} uncommitted change(s){hidden} saved to {} (ignored files are not saved)",
                         repo.settings().wip_branch_for(&wt.wip_key())
                     ));
                 }
-                Disposition::Force => a.note(format!("discarding {dirty} uncommitted change(s)")),
+                Disposition::Force => {
+                    a.note(format!("discarding {dirty} uncommitted change(s){hidden}"))
+                }
             }
         }
         let subs = worktree::initialized_submodules(&wt.path, wt.git_dir.as_deref())?;

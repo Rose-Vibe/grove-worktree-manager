@@ -237,10 +237,32 @@ pub struct Worktree {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
-    /// Changed, staged and untracked entries.
+    /// Changed, staged and untracked entries, plus `hidden`.
     pub dirty: usize,
-    /// [`plan::fingerprint`] of the raw status output.
+    /// [`plan::fingerprint`] of the raw status output and the hidden changes.
     pub fingerprint: String,
+    /// Edited files `git status` doesn't report because they are skip-worktree or
+    /// assume-unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
+}
+
+impl Status {
+    /// `" (including ...)"` naming the hidden changes, or empty.
+    pub fn hidden_note(&self) -> String {
+        if self.hidden.is_empty() {
+            return String::new();
+        }
+        const SHOWN: usize = 5;
+        let mut list = self.hidden[..self.hidden.len().min(SHOWN)].join(", ");
+        if self.hidden.len() > SHOWN {
+            list.push_str(&format!(", and {} more", self.hidden.len() - SHOWN));
+        }
+        format!(
+            " (including {} edited skip-worktree or assume-unchanged file(s) `git status` doesn't show: {list})",
+            self.hidden.len()
+        )
+    }
 }
 
 impl Worktree {
@@ -517,15 +539,173 @@ pub const STATUS_ARGS: &[&str] = &[
     "--no-renames",
 ];
 
+/// Passed to the status, `ls-files` and `add` calls grove's safety checks rely on: a stale or
+/// misbehaving fsmonitor daemon could otherwise report a changed file as unchanged.
+pub const NO_FSMONITOR: &str = "core.fsmonitor=false";
+
 pub fn read_status(path: &Path) -> Result<Status> {
     let raw = Git::new(path)
         .read_only()
+        .config(NO_FSMONITOR)
         .run(STATUS_ARGS)
         .with_context(|| format!("reading status of {}", path.display()))?;
+    let hidden = hidden_changes(path).with_context(|| {
+        format!(
+            "checking skip-worktree and assume-unchanged files in {}",
+            path.display()
+        )
+    })?;
+    let mut fingerprinted = raw.clone();
+    for h in &hidden {
+        fingerprinted.extend_from_slice(b"\0hidden\0");
+        fingerprinted.extend_from_slice(h.path.as_bytes());
+        fingerprinted.push(0);
+        fingerprinted.extend_from_slice(h.worktree_oid.as_deref().unwrap_or("?").as_bytes());
+    }
     Ok(Status {
-        dirty: count_status_entries(&raw),
-        fingerprint: plan::fingerprint(&raw),
+        dirty: count_status_entries(&raw) + hidden.len(),
+        fingerprint: plan::fingerprint(&fingerprinted),
+        hidden: hidden.into_iter().map(|h| h.path).collect(),
     })
+}
+
+/// A skip-worktree or assume-unchanged file whose content differs from its index entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenChange {
+    /// Relative to the checkout, `/`-separated, as in the index.
+    pub path: String,
+    pub mode: String,
+    /// The file's blob id with the path's clean filters applied; `None` when it couldn't be
+    /// hashed (it is then treated as changed).
+    pub worktree_oid: Option<String>,
+}
+
+struct FlaggedEntry {
+    mode: String,
+    oid: String,
+    path: String,
+}
+
+/// Stage-0 index entries flagged skip-worktree or assume-unchanged, except gitlinks.
+fn flagged_entries(git: &Git) -> Result<Vec<FlaggedEntry>> {
+    let raw = git.run(["ls-files", "-v", "-s", "-z"])?;
+    let mut out = Vec::new();
+    for rec in raw.split(|b| *b == 0) {
+        // `<tag> <mode> <oid> <stage>\t<path>`: tag `S` is skip-worktree, a lowercase tag is
+        // assume-unchanged.
+        let Some(tab) = rec.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&rec[..tab]);
+        let mut f = meta.split(' ');
+        let (Some(tag), Some(mode), Some(oid), Some(stage)) =
+            (f.next(), f.next(), f.next(), f.next())
+        else {
+            continue;
+        };
+        let flagged = tag == "S" || tag.bytes().all(|b| b.is_ascii_lowercase());
+        if !flagged || stage != "0" || mode == "160000" {
+            continue;
+        }
+        out.push(FlaggedEntry {
+            mode: mode.to_string(),
+            oid: oid.to_string(),
+            path: String::from_utf8_lossy(&rec[tab + 1..]).into_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// `hash-object --stdin-paths`, which applies each path's clean filters (autocrlf,
+/// `.gitattributes` eol, filter drivers), so the ids compare with index ids. Paths are relative
+/// to `git`'s dir, which must be the checkout's top level.
+pub fn hash_paths(git: &Git, paths: &[&str], write: bool) -> Result<Vec<String>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["hash-object"];
+    if write {
+        args.push("-w");
+    }
+    args.push("--stdin-paths");
+    let input: Vec<u8> = paths
+        .iter()
+        .flat_map(|p| [p.as_bytes(), b"\n"])
+        .flatten()
+        .copied()
+        .collect();
+    let out = git.run_with_input(&args, &input)?;
+    let oids: Vec<String> = String::from_utf8_lossy(&out)
+        .lines()
+        .map(String::from)
+        .collect();
+    if oids.len() != paths.len() {
+        anyhow::bail!(
+            "`git hash-object --stdin-paths` returned {} ids for {} paths",
+            oids.len(),
+            paths.len()
+        );
+    }
+    Ok(oids)
+}
+
+/// Edits `git status` can't see: skip-worktree or assume-unchanged files that exist on disk and
+/// differ from their index entry. Flagged files absent from disk (e.g. outside a sparse
+/// checkout) don't count.
+pub fn hidden_changes(path: &Path) -> Result<Vec<HiddenChange>> {
+    let git = Git::new(path)
+        .read_only()
+        .config(NO_FSMONITOR)
+        .config("core.safecrlf=false");
+    let mut changed = Vec::new();
+    let mut to_hash = Vec::new();
+    for e in flagged_entries(&git)? {
+        let full = path.join(&e.path);
+        let unhashable = |e: FlaggedEntry| HiddenChange {
+            path: e.path,
+            mode: e.mode,
+            worktree_oid: None,
+        };
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                changed.push(unhashable(e));
+                continue;
+            }
+        };
+        if meta.is_symlink() && e.mode == "120000" {
+            let target = std::fs::read_link(&full)
+                .ok()
+                .map(|t| t.to_string_lossy().replace('\\', "/"));
+            let blob = git.run(["cat-file", "blob", &e.oid]).ok();
+            if target.zip(blob).is_none_or(|(t, b)| t.as_bytes() != b) {
+                changed.push(unhashable(e));
+            }
+        } else if meta.is_file()
+            && !meta.is_symlink()
+            // `--stdin-paths` reads lines and C-unquotes a leading `"`.
+            && !e.path.contains('\n')
+            && !e.path.starts_with('"')
+        {
+            to_hash.push(e);
+        } else {
+            changed.push(unhashable(e));
+        }
+    }
+    let names: Vec<&str> = to_hash.iter().map(|e| e.path.as_str()).collect();
+    let oids = hash_paths(&git, &names, false)?;
+    for (e, oid) in to_hash.into_iter().zip(oids) {
+        if oid != e.oid {
+            changed.push(HiddenChange {
+                path: e.path,
+                mode: e.mode,
+                worktree_oid: Some(oid),
+            });
+        }
+    }
+    changed.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(changed)
 }
 
 /// The submodule paths `.gitmodules` in `root` declares, as absolute paths.

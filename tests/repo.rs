@@ -744,6 +744,23 @@ fn remove_blocks_initialized_submodules_until_forced() {
 }
 
 #[test]
+fn remove_blocks_skip_worktree_edits_until_forced() {
+    let env = TestEnv::new();
+    let root = env.root("r", "");
+    let remote = env.bare_remote("alpha");
+    let repo = env.clone_repo(&root, "alpha", &remote, "");
+    let main = env.main_of(&repo);
+    env.git(&main, &["update-index", "--skip-worktree", "README.md"]);
+    env.write(&main.join("README.md"), "local edit\n");
+
+    assert_blocked(&remove(&env, &root, &["alpha", "--yes"]), "skip-worktree");
+    assert!(repo.is_dir());
+    let out = remove(&env, &root, &["alpha", "--force", "--yes"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(!repo.exists());
+}
+
+#[test]
 fn remove_unlinks_links_without_touching_targets() {
     let env = TestEnv::new();
     let root = env.root("r", "");

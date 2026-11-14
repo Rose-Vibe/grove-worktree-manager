@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::error::GroveError;
 use crate::git::Git;
-use crate::naming;
+use crate::{naming, worktree};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WipResult {
@@ -77,9 +77,16 @@ pub fn save(
     } else {
         let _ = std::fs::remove_file(&tmp.0);
     }
-    let staged = git.clone().env("GIT_INDEX_FILE", &tmp.0);
+    let staged = git
+        .clone()
+        .config(worktree::NO_FSMONITOR)
+        .config("core.safecrlf=false")
+        .env("GIT_INDEX_FILE", &tmp.0);
+    stage_hidden_changes(path, &staged)?;
+    // Without `--sparse`, files present outside a sparse checkout's patterns aren't staged, though
+    // status reports their edits. Absent skip-worktree files still aren't recorded as deleted.
     staged
-        .run(["add", "-A"])
+        .run(["add", "-A", "--sparse"])
         .context("staging into a temp index")?;
     let tree = staged.text(["write-tree"])?;
     drop(tmp);
@@ -117,6 +124,49 @@ pub fn save(
         branch: wip_branch.to_string(),
         commit,
     }))
+}
+
+/// Stages edits to skip-worktree and assume-unchanged files into the temp index `staged` points
+/// at, which `add -A` alone would skip. The real index keeps its flags.
+fn stage_hidden_changes(path: &Path, staged: &Git) -> Result<()> {
+    let hidden = worktree::hidden_changes(path)?;
+    if hidden.is_empty() {
+        return Ok(());
+    }
+    let mut list = Vec::new();
+    for h in &hidden {
+        list.extend_from_slice(h.path.as_bytes());
+        list.push(0);
+    }
+    staged
+        .run_with_input(
+            [
+                "update-index",
+                "--no-skip-worktree",
+                "--no-assume-unchanged",
+                "-z",
+                "--stdin",
+            ],
+            &list,
+        )
+        .context("clearing skip-worktree and assume-unchanged in the temp index")?;
+    // Explicit entries, so the edit is staged even if the file's stat data still matches the
+    // index (`add -A` trusts it).
+    let hashable: Vec<&worktree::HiddenChange> =
+        hidden.iter().filter(|h| h.worktree_oid.is_some()).collect();
+    let names: Vec<&str> = hashable.iter().map(|h| h.path.as_str()).collect();
+    let oids = worktree::hash_paths(staged, &names, true)?;
+    let mut info = Vec::new();
+    for (h, oid) in hashable.iter().zip(&oids) {
+        info.extend_from_slice(format!("{} {oid}\t{}", h.mode, h.path).as_bytes());
+        info.push(0);
+    }
+    if !info.is_empty() {
+        staged
+            .run_with_input(["update-index", "-z", "--index-info"], &info)
+            .context("staging skip-worktree and assume-unchanged edits")?;
+    }
+    Ok(())
 }
 
 /// Paths whose gitlink (mode 160000) entry differs between two trees.
@@ -333,6 +383,54 @@ mod tests {
         assert_eq!(files_in(&t, "wip/fresh"), vec!["a.txt"]);
         let parents = t.git(&t.main(), &["log", "-1", "--format=%P", &r.commit]);
         assert!(parents.is_empty(), "{parents}");
+    }
+
+    #[test]
+    fn saves_hidden_and_sparse_edits_without_touching_the_real_index() {
+        let t = TempRepo::new();
+        let wt = t.add_worktree("w", "feat");
+        t.commit(&wt, "skip.txt", "a\n", "skip");
+        t.commit(&wt, "assume.txt", "a\n", "assume");
+        t.commit(&wt, "absent.txt", "a\n", "absent");
+        t.git(&wt, &["update-index", "--skip-worktree", "skip.txt"]);
+        t.git(&wt, &["update-index", "--assume-unchanged", "assume.txt"]);
+        t.git(&wt, &["update-index", "--skip-worktree", "absent.txt"]);
+        fs::remove_file(wt.join("absent.txt")).unwrap();
+        fs::write(wt.join("skip.txt"), "skip edit\n").unwrap();
+        fs::write(wt.join("assume.txt"), "assume edit\n").unwrap();
+        let head = t.git(&wt, &["rev-parse", "HEAD"]);
+        let git_dir =
+            PathBuf::from(t.git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]));
+        let index_before = fs::read(git_dir.join("index")).unwrap();
+        let flags_before = t.git(&wt, &["ls-files", "-v"]);
+
+        save(&wt, Some(&head), "wip/feat", "feat", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(git_dir.join("index")).unwrap(), index_before);
+        assert_eq!(t.git(&wt, &["ls-files", "-v"]), flags_before);
+        let show = |f: &str| t.git(&t.main(), &["show", &format!("wip/feat:{f}")]);
+        assert_eq!(show("skip.txt"), "skip edit");
+        assert_eq!(show("assume.txt"), "assume edit");
+        assert_eq!(show("absent.txt"), "a");
+    }
+
+    #[test]
+    fn saves_edits_outside_the_sparse_checkout_patterns() {
+        let t = TempRepo::new();
+        let wt = t.add_worktree("w", "feat");
+        t.commit(&wt, "in/i.txt", "i\n", "in");
+        let head = t.commit(&wt, "out/o.txt", "o\n", "out");
+        t.git(&wt, &["sparse-checkout", "set", "in"]);
+        assert!(!wt.join("out").exists());
+        fs::create_dir_all(wt.join("out")).unwrap();
+        fs::write(wt.join("out").join("o.txt"), "edited\n").unwrap();
+
+        save(&wt, Some(&head), "wip/feat", "feat", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.git(&t.main(), &["show", "wip/feat:out/o.txt"]), "edited");
+        assert_eq!(t.git(&t.main(), &["show", "wip/feat:in/i.txt"]), "i");
     }
 
     #[test]

@@ -823,7 +823,11 @@ fn assess_removal(repo: &Repo, force: bool) -> Result<RemovePlan> {
         if let Some(s) = &wt.status
             && s.dirty > 0
         {
-            blocks.push(format!("{p} has {} uncommitted change(s)", s.dirty));
+            blocks.push(format!(
+                "{p} has {} uncommitted change(s){}",
+                s.dirty,
+                s.hidden_note()
+            ));
         }
         for n in &wt.nested {
             notes.push(format!(

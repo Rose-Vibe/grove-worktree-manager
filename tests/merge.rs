@@ -240,6 +240,17 @@ fn refuses_dirty_or_busy_checkouts() {
         .stderr(contains("uncommitted"));
     std::fs::remove_file(wt.join("dirty.txt")).unwrap();
 
+    // An edit `git status` hides counts too.
+    env.git(&wt, &["update-index", "--assume-unchanged", "f.txt"]);
+    env.write(&wt.join("f.txt"), "edited\n");
+    env.grove(&repo)
+        .args(["wt", "merge", "feat"])
+        .assert()
+        .code(4)
+        .stderr(contains("assume-unchanged"));
+    env.git(&wt, &["update-index", "--no-assume-unchanged", "f.txt"]);
+    env.git(&wt, &["checkout", "--", "f.txt"]);
+
     // An untracked file in the target checkout blocks too, stricter than git.
     env.write(&main.join("untracked.txt"), "x");
     env.grove(&repo)
