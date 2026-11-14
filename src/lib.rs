@@ -1,16 +1,54 @@
+//! grove: manage repos laid out as a repo dir holding a main checkout plus git worktrees.
+
+pub mod cli;
+pub mod commands;
+pub mod config;
+pub mod discover;
+pub mod error;
+pub mod git;
+pub mod hooks;
+pub mod lock;
+pub mod paths;
+pub mod pid;
+pub mod plan;
+pub mod ui;
+
+#[cfg(test)]
+mod testutil;
+
 use std::process::ExitCode;
 
 use clap::Parser;
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "grove",
-    version,
-    about = "Manage repos laid out as a main checkout plus git worktrees"
-)]
-struct Cli {}
+use crate::error::{GroveError, exit_code_for};
 
 pub fn main() -> ExitCode {
-    let _cli = Cli::parse();
-    ExitCode::SUCCESS
+    let cli = match cli::Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(if e.use_stderr() {
+                error::EXIT_USAGE
+            } else {
+                error::EXIT_OK
+            });
+        }
+    };
+    ui::set_verbosity(if cli.global.quiet {
+        -1
+    } else {
+        cli.global.verbose.min(i8::MAX as u8) as i8
+    });
+    match commands::run(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if !matches!(
+                err.downcast_ref::<GroveError>(),
+                Some(GroveError::Silent(_))
+            ) {
+                ui::error(format!("{err:#}"));
+            }
+            ExitCode::from(exit_code_for(&err))
+        }
+    }
 }

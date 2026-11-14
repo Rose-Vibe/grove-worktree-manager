@@ -1,0 +1,275 @@
+//! Path normalization and comparison, plus link (junction/symlink) detection and removal.
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+/// Converts git's `C:/x/y` to `C:\x\y` on Windows, strips `\\?\` where safe and drops
+/// trailing separators. Purely lexical.
+pub fn normalize(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let p = PathBuf::from(p.to_string_lossy().replace('/', "\\"));
+    #[cfg(not(windows))]
+    let p = p.to_path_buf();
+    let simplified = dunce::simplified(&p);
+    simplified.components().collect()
+}
+
+/// `dunce::canonicalize`: resolves links and 8.3 names without producing `\\?\` paths.
+pub fn canonicalize(p: &Path) -> Result<PathBuf> {
+    dunce::canonicalize(p).with_context(|| format!("resolving {}", p.display()))
+}
+
+/// Canonicalizes if the path exists, else normalizes it lexically against `cwd`.
+pub fn absolutize(p: &Path, cwd: &Path) -> PathBuf {
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    if let Ok(c) = dunce::canonicalize(&joined) {
+        return c;
+    }
+    let mut out = PathBuf::new();
+    for comp in normalize(&joined).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// A path as git should receive it on the command line.
+pub fn to_git_string(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn component_key(c: &Component<'_>) -> String {
+    let s = c.as_os_str().to_string_lossy();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Path equality after normalization; case-insensitive on Windows.
+pub fn eq(a: &Path, b: &Path) -> bool {
+    let (a, b) = (normalize(a), normalize(b));
+    let ac: Vec<_> = a.components().map(|c| component_key(&c)).collect();
+    let bc: Vec<_> = b.components().map(|c| component_key(&c)).collect();
+    ac == bc
+}
+
+/// Component-wise prefix test (`a/bc` does not start with `a/b`); case-insensitive on Windows.
+/// A path starts with itself.
+pub fn starts_with(path: &Path, base: &Path) -> bool {
+    strip_prefix(path, base).is_some()
+}
+
+/// The remainder of `path` below `base`, using [`starts_with`]'s rules.
+pub fn strip_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
+    let (path, base) = (normalize(path), normalize(base));
+    let mut pc = path.components();
+    for bc in base.components() {
+        let next = pc.next()?;
+        if component_key(&next) != component_key(&bc) {
+            return None;
+        }
+    }
+    Some(pc.collect())
+}
+
+/// Case-insensitive string comparison, used for worktree names and other dir names.
+pub fn name_eq(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// A junction or symlink found inside a tree.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Link {
+    pub path: PathBuf,
+    pub target: Option<PathBuf>,
+    /// Windows dir symlink or junction (removed with `remove_dir`).
+    pub is_dir: bool,
+}
+
+/// Finds every junction and symlink under `root` without following any of them. The top-level
+/// `.git` entry is skipped.
+pub fn find_links(root: &Path) -> Result<Vec<Link>> {
+    let git_entry = root.join(".git");
+    let walker = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|e| e.path() != git_entry);
+    let mut links = Vec::new();
+    for entry in walker {
+        let entry = entry.with_context(|| format!("walking {}", root.display()))?;
+        if entry.path_is_symlink() {
+            let ft = entry.file_type();
+            links.push(Link {
+                path: entry.path().to_path_buf(),
+                target: std::fs::read_link(entry.path()).ok(),
+                is_dir: is_dir_link(&ft),
+            });
+        }
+    }
+    links.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(links)
+}
+
+#[cfg(windows)]
+fn is_dir_link(ft: &std::fs::FileType) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    ft.is_symlink_dir()
+}
+
+#[cfg(not(windows))]
+fn is_dir_link(_ft: &std::fs::FileType) -> bool {
+    false
+}
+
+/// Removes the link itself; its target is never touched.
+pub fn remove_link(link: &Link) -> io::Result<()> {
+    if link.is_dir {
+        std::fs::remove_dir(&link.path)
+    } else {
+        std::fs::remove_file(&link.path)
+    }
+}
+
+/// Removes every link under `root`, returning what was removed. Stops at the first failure.
+pub fn unlink_all(root: &Path) -> Result<Vec<Link>> {
+    let links = find_links(root)?;
+    for link in &links {
+        remove_link(link).with_context(|| format!("removing link {}", link.path.display()))?;
+    }
+    Ok(links)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_git_style_paths() {
+        if cfg!(windows) {
+            assert_eq!(normalize(Path::new("C:/a/b/")), PathBuf::from(r"C:\a\b"));
+            assert_eq!(
+                normalize(Path::new(r"\\?\C:\a\b")),
+                PathBuf::from(r"C:\a\b")
+            );
+            assert!(eq(Path::new("C:/A/b"), Path::new(r"c:\a\B")));
+        } else {
+            assert_eq!(normalize(Path::new("/a/b/")), PathBuf::from("/a/b"));
+            assert!(!eq(Path::new("/A/b"), Path::new("/a/b")));
+        }
+    }
+
+    #[test]
+    fn prefix_is_component_wise() {
+        let base = if cfg!(windows) {
+            r"C:\r\worktrees"
+        } else {
+            "/r/worktrees"
+        };
+        let inside = if cfg!(windows) {
+            r"C:\r\worktrees\x\src"
+        } else {
+            "/r/worktrees/x/src"
+        };
+        let sibling = if cfg!(windows) {
+            r"C:\r\worktrees2\x"
+        } else {
+            "/r/worktrees2/x"
+        };
+        assert!(starts_with(Path::new(inside), Path::new(base)));
+        assert!(starts_with(Path::new(base), Path::new(base)));
+        assert!(!starts_with(Path::new(sibling), Path::new(base)));
+        assert_eq!(
+            strip_prefix(Path::new(inside), Path::new(base)).unwrap(),
+            PathBuf::from("x").join("src")
+        );
+    }
+
+    #[test]
+    fn absolutize_resolves_dots_for_missing_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = canonicalize(tmp.path()).unwrap();
+        let p = absolutize(Path::new("a/../b/./c"), &cwd);
+        assert_eq!(p, cwd.join("b").join("c"));
+        assert_eq!(absolutize(Path::new("."), &cwd), cwd);
+    }
+
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            junction::create(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn unlink_all_keeps_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = canonicalize(tmp.path()).unwrap();
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "keep").unwrap();
+
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        std::fs::create_dir_all(tree.join("node_modules").join("pkg")).unwrap();
+        assert!(make_dir_link(&target, &tree.join("top")));
+        assert!(make_dir_link(
+            &target,
+            &tree.join("node_modules").join("nested")
+        ));
+        // Links inside .git are not ours to touch.
+        assert!(make_dir_link(&target, &tree.join(".git").join("ignored")));
+
+        let links = find_links(&tree).unwrap();
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert!(links.iter().all(|l| l.target.is_some()));
+
+        unlink_all(&tree).unwrap();
+        assert!(!tree.join("top").exists());
+        assert!(!tree.join("node_modules").join("nested").exists());
+        assert!(tree.join(".git").join("ignored").exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert!(find_links(&tree).unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_symlinks_are_found_when_creatable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = canonicalize(tmp.path()).unwrap();
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(dir.join("f.txt"), tree.join("l")).is_ok();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(dir.join("f.txt"), tree.join("l")).is_ok();
+        if !made {
+            return;
+        }
+        let links = find_links(&tree).unwrap();
+        assert_eq!(links.len(), 1);
+        assert!(!links[0].is_dir);
+        unlink_all(&tree).unwrap();
+        assert!(dir.join("f.txt").exists());
+    }
+}

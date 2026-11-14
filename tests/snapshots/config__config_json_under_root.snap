@@ -1,0 +1,91 @@
+---
+source: tests/config.rs
+expression: text
+---
+{
+  "repo": {
+    "name": "alpha",
+    "dir": "[TMP]/work/repos/alpha",
+    "main": "[TMP]/work/repos/alpha/alpha",
+    "worktrees_dir": "[TMP]/work/repos/alpha/worktrees",
+    "config": "[TMP]/work/repos/alpha/grove.repo.toml"
+  },
+  "root": {
+    "config": "[TMP]/work/grove.root.toml",
+    "repos_dir": "[TMP]/work/repos"
+  },
+  "settings": {
+    "repo": {
+      "main": null,
+      "worktrees-dir": "worktrees",
+      "relative-paths": false
+    },
+    "branch": {
+      "format": "me/{name}",
+      "base": "develop",
+      "fetch": true,
+      "remote": "origin",
+      "auto-delete": "created"
+    },
+    "worktree": {
+      "include": [
+        "CLAUDE.local.md",
+        ".claude/settings.local.json"
+      ]
+    },
+    "wip": {
+      "branch": "wip/{branch}"
+    },
+    "prune": {
+      "min-age": "10m"
+    },
+    "merge": {
+      "mode": "ff-only",
+      "remove": true
+    },
+    "hooks": {
+      "inherit": true,
+      "before-worktree-create": [],
+      "after-worktree-create": [
+        "echo root",
+        [
+          "node",
+          "x.js"
+        ]
+      ],
+      "before-worktree-remove": [],
+      "after-worktree-remove": [],
+      "before-repo-rename": [],
+      "after-repo-rename": [],
+      "before-repo-remove": [],
+      "after-repo-remove": [],
+      "shell": null
+    }
+  },
+  "sources": {
+    "branch.auto-delete": "default",
+    "branch.base": "repo",
+    "branch.fetch": "default",
+    "branch.format": "root",
+    "branch.remote": "default",
+    "hooks.after-repo-remove": "default",
+    "hooks.after-repo-rename": "default",
+    "hooks.after-worktree-create": "root-and-repo",
+    "hooks.after-worktree-remove": "default",
+    "hooks.before-repo-remove": "default",
+    "hooks.before-repo-rename": "default",
+    "hooks.before-worktree-create": "default",
+    "hooks.before-worktree-remove": "default",
+    "hooks.inherit": "default",
+    "hooks.shell": "default",
+    "merge.mode": "default",
+    "merge.remove": "default",
+    "prune.min-age": "default",
+    "repo.main": "default",
+    "repo.relative-paths": "default",
+    "repo.worktrees-dir": "default",
+    "wip.branch": "default",
+    "worktree.include": "default"
+  },
+  "warnings": []
+}
