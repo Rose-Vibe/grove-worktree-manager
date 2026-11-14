@@ -45,7 +45,7 @@ pub fn main() -> ExitCode {
     ui::set_verbosity(if cli.global.quiet {
         -1
     } else {
-        cli.global.verbose.min(i8::MAX as u8) as i8
+        i8::try_from(cli.global.verbose).unwrap_or(i8::MAX)
     });
     match commands::run(&cli) {
         Ok(()) => ExitCode::SUCCESS,

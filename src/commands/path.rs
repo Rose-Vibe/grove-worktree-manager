@@ -54,7 +54,7 @@ fn resolve(ctx: &Context, target: &str) -> Result<PathBuf> {
     })?;
     match rest {
         None => Ok(repo.dir.clone()),
-        Some("") | Some("0") => {
+        Some("" | "0") => {
             repo.ensure_main_exists()?;
             Ok(repo.main.clone())
         }

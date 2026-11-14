@@ -109,7 +109,9 @@ Key details:
   skipped, and a failed fetch warns and falls back to local refs.
 - **`branch.auto-delete = "created"`** deletes a worktree's branch on removal only if grove
   created it (`git config branch.<b>.grove-created true`), it's merged, and no other worktree has
-  it checked out. `wip/` branches are never deleted.
+  it checked out. The delete is compare-and-swap against the commit checked for merging, so a
+  branch that moved in the meantime is kept. `wip/` branches (and any matching `wip.branch`'s
+  prefix) are never deleted.
 - **`worktree.include`** entries are copied from the main checkout into each new worktree when
   missing there: files and dirs, relative paths only, links skipped. If neither file sets
   `include`, a legacy `worktree-include` file in the repo dir (one path per line, `#` comments) is
@@ -160,8 +162,11 @@ grove wt merge [feat]                  # into its base (grove-base, else main's 
 grove wt merge feat --merge --keep     # merge commit; keep worktree and branch
 grove wt merge feat --into release
 grove wt prune                         # remove merged worktrees (prints the plan; see below)
+grove wt prune --min-age 1h            # override prune.min-age for this run
+grove wt rm feat --dry-run             # show the verdict and reasons; exit 4 if it would be refused
 grove wt lock feat                     # reason "grove: locked"; blocks until unlocked
-grove wt lock feat --pid 1234          # released when pid 1234 exits
+grove wt lock feat --reason "demo"     # any reason; also never goes stale
+grove wt lock feat --pid 1234          # "grove pid 1234: locked"; stale once pid 1234 exits
 grove wt unlock feat
 ```
 
@@ -171,8 +176,10 @@ Names are compared case-insensitively.
 
 `wt merge` refuses a dirty or mid-operation worktree, and a dirty checkout of the target branch.
 If the target is checked out, it runs `git merge --ff-only` (or `--no-ff` with `--merge`) there.
-If not, it fast-forwards the ref directly. A failed merge-mode merge is aborted. There is no fetch
-or push.
+If not, it fast-forwards the ref directly (`--merge` needs a checkout). A failed merge-mode merge
+is aborted. There is no fetch or push. Unless `--keep` or `merge.remove = false`, the worktree is
+checked for removal before merging (if that would be refused, nothing is merged) and checked again
+when it is removed after the merge.
 
 ### Repos: `grove repo`
 
@@ -194,11 +201,12 @@ retry briefly while Windows reports the dir in use, and roll back the inner rena
 fails. It refuses before any hook runs if the new name is taken next to the repo dir or, when the
 main checkout is renamed too, inside it.
 
-`repo remove` is blocked unless you pass `--force` by any of:
+`repo remove` is blocked by a live or pid-less lock on any worktree, even with `--force`, and
+unless you pass `--force` by any of:
 - uncommitted work
 - unpushed commits (`git log --all --not --remotes`), or no remote at all
 - an in-progress op
-- a blocking lock
+- a checkout whose `.git` link is broken
 - a worktree registered outside the repo dir
 - initialized submodules in any checkout (their own unpushed work isn't checked)
 - a nested git repo in any checkout (ignored or not) that isn't a registered worktree or a
@@ -306,7 +314,7 @@ Single explicit targets (`wt rm <name>`, `wt merge`, `repo rename <new>`) run im
 | Code | Meaning |
 |---|---|
 | 0 | ok |
-| 1 | error, or one or more after-hooks failed |
+| 1 | error (including a target that changed after it was checked), or any hook failed |
 | 2 | usage error |
 | 3 | needs confirmation |
 | 4 | blocked (a single target was refused) |
@@ -375,7 +383,7 @@ Environment variables:
 | `GROVE_REPO`, `GROVE_REPO_DIR`, `GROVE_MAIN` | all |
 | `GROVE_WORKTREE`, `GROVE_WORKTREE_NAME`, `GROVE_BRANCH`, `GROVE_SLOT` | worktree events |
 | `GROVE_DISPOSITION` (`none`, `wip`, `force`) | remove events |
-| `GROVE_WIP_BRANCH` | remove events, when a WIP commit was made |
+| `GROVE_WIP_BRANCH` | `after-worktree-remove`, when a WIP commit was made |
 | `GROVE_OLD_NAME`, `GROVE_NEW_NAME`, `GROVE_OLD_REPO_DIR`, `GROVE_NEW_REPO_DIR` | rename events |
 
 ### Slots

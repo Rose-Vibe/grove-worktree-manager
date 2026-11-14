@@ -50,7 +50,8 @@ pub struct PlanAction {
     pub target: String,
     /// HEAD oid, if the target is a checkout with a commit.
     pub head: Option<String>,
-    /// [`fingerprint`] of `git status --porcelain=v2 -z`, if the target is a checkout.
+    /// A status [`fingerprint`] ([`crate::worktree::Status::fingerprint`] for a worktree; one
+    /// over every checkout for `repo remove`).
     pub status: Option<String>,
     /// e.g. `remove`, `keep`, `rename`.
     pub action: String,

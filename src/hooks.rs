@@ -198,9 +198,7 @@ fn find_default_shell() -> ShellSpec {
             }
         }
     }
-    let sh = which::which("sh")
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "sh".into());
+    let sh = which::which("sh").map_or_else(|_| "sh".into(), |p| p.to_string_lossy().into_owned());
     ShellSpec {
         argv: vec![sh, "-c".into()],
         path_prepend: None,

@@ -210,13 +210,13 @@ fn validate_sections(
         parse_duration(age).with_context(|| format!("prune.min-age {}", ctx()))?;
     }
     if let Some(hooks) = hooks {
-        if hooks.shell.as_ref().is_some_and(|s| s.is_empty()) {
+        if hooks.shell.as_ref().is_some_and(std::vec::Vec::is_empty) {
             bail!("hooks.shell must not be empty {}", ctx());
         }
         for event in HookEvent::ALL {
             for hook in hooks.list(event).into_iter().flatten() {
                 if let Hook::Argv(argv) = hook
-                    && argv.first().is_none_or(|a| a.is_empty())
+                    && argv.first().is_none_or(std::string::String::is_empty)
                 {
                     bail!(
                         "hooks.{}: an argv hook needs a program as its first element {}",
@@ -563,7 +563,10 @@ pub fn resolve(repo: Option<&RepoFile>, root: Option<&RootFile>) -> Result<Resol
             include: pick!(
                 "worktree.include",
                 worktree.include,
-                DEFAULT_INCLUDE.iter().map(|s| s.to_string()).collect()
+                DEFAULT_INCLUDE
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect()
             ),
         },
         wip: WipSettings {

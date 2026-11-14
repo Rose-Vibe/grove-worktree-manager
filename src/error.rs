@@ -20,7 +20,7 @@ pub enum GroveError {
     Blocked { reasons: Vec<String> },
 
     /// One or more hooks failed. Before-hook failures abort; after-hook failures are reported at the end.
-    #[error("{} hook(s) failed: {}", failures.len(), failures.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("; "))]
+    #[error("{} hook(s) failed: {}", failures.len(), failures.iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join("; "))]
     HooksFailed {
         failures: Vec<crate::hooks::HookFailure>,
     },
@@ -45,8 +45,7 @@ impl GroveError {
 
 pub fn exit_code_for(err: &anyhow::Error) -> u8 {
     err.downcast_ref::<GroveError>()
-        .map(GroveError::exit_code)
-        .unwrap_or(EXIT_ERROR)
+        .map_or(EXIT_ERROR, GroveError::exit_code)
 }
 
 #[cfg(test)]

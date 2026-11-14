@@ -63,9 +63,7 @@ pub fn new(
 ) -> Result<()> {
     let repo = selected_repo(ctx)?;
     let state = RepoState::load(repo, &LoadOptions::default())?;
-    let branch = branch
-        .map(String::from)
-        .unwrap_or_else(|| repo.settings().branch_for(name));
+    let branch = branch.map_or_else(|| repo.settings().branch_for(name), String::from);
     create::check_available(repo, &state, name, &branch, true)?;
 
     let current = state
@@ -145,9 +143,10 @@ pub fn checkout(
     } else {
         bail!("no branch `{branch}` locally or on remote `{remote}`");
     };
-    let name = name
-        .map(String::from)
-        .unwrap_or_else(|| naming::name_from_branch(&settings.branch.format, &branch));
+    let name = name.map_or_else(
+        || naming::name_from_branch(&settings.branch.format, &branch),
+        String::from,
+    );
     create::check_available(repo, &state, &name, &branch, false)?;
     let created = create::create(
         repo,

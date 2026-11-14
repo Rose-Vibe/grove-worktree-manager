@@ -319,7 +319,7 @@ impl fmt::Display for GitVersion {
     }
 }
 
-/// `merge-tree --write-tree`.
+/// The first git with `merge-tree --write-tree`, which merged detection needs.
 pub const MIN_VERSION: GitVersion = GitVersion(2, 38, 0);
 /// Needed to read repos with `extensions.relativeWorktrees`.
 pub const MIN_VERSION_RELATIVE: GitVersion = GitVersion(2, 48, 0);

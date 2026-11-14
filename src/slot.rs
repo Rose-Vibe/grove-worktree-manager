@@ -186,7 +186,7 @@ pub fn duplicate_losers(entries: &[SlotEntry]) -> HashSet<String> {
 }
 
 pub fn lowest_free(used: &BTreeSet<u32>) -> u32 {
-    (1..)
+    (1..=u32::MAX)
         .find(|n| !used.contains(n))
         .expect("u32 slots exhausted")
 }

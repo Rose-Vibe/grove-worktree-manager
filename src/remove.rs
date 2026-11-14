@@ -184,7 +184,7 @@ pub struct RemoveOptions {
 }
 
 /// The nested repos the walk found, or why it couldn't finish.
-pub type NestedScan = std::result::Result<Vec<PathBuf>, String>;
+type NestedScan = std::result::Result<Vec<PathBuf>, String>;
 
 impl RemoveOptions {
     pub fn single(disposition: Disposition, no_hooks: bool) -> RemoveOptions {
@@ -342,7 +342,7 @@ fn classify_with(
         let hidden = wt
             .status
             .as_ref()
-            .map_or(String::new(), |s| s.hidden_note());
+            .map_or(String::new(), super::worktree::Status::hidden_note);
         if dirty > 0 {
             match d {
                 Disposition::None => a.block(format!(
@@ -922,7 +922,6 @@ fn execute(
     let mut leftover_dir = None;
     if wt.path.exists() {
         // git can exit 0 and leave the dir behind (e.g. with links it didn't remove).
-        // remove_dir_all doesn't follow links.
         match paths::remove_dir_all_retry(&wt.path) {
             Ok(()) => {}
             // Windows can't delete a process's cwd, e.g. the shell Claude Code runs a hook in.

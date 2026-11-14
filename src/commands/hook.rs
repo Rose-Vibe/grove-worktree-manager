@@ -37,7 +37,10 @@ pub fn run(cmd: &HookCommand) -> Result<()> {
     let event = match cmd {
         HookCommand::WorktreeCreate => "worktree-create",
         HookCommand::WorktreeRemove => "worktree-remove",
-        HookCommand::CleanupDir { path } => return cleanup_dir(path),
+        HookCommand::CleanupDir { path } => {
+            cleanup_dir(path);
+            return Ok(());
+        }
     };
     let mut log = LogLine::default();
     let result = (|| -> Result<Option<PathBuf>> {
@@ -110,7 +113,7 @@ fn create(input: &Map<String, Value>, log: &mut LogLine) -> Result<PathBuf> {
         &base.oid[..base.oid.len().min(10)],
         base.step.describe()
     ));
-    let keep_lock = agent_lock_reason(&opt_field(input, "session_id"));
+    let keep_lock = agent_lock_reason(opt_field(input, "session_id").as_deref());
     let created = create::create(
         &repo,
         &CreateRequest {
@@ -157,14 +160,11 @@ fn head_base(cwd: &Path) -> Result<ResolvedBase> {
 /// for it, since Claude Code doesn't lock worktrees a hook creates. Without it, `prune` would
 /// remove a live agent's fresh (and therefore "merged") worktree once it passed `prune.min-age`.
 /// It goes stale when that process exits.
-fn agent_lock_reason(session: &Option<String>) -> Option<String> {
+fn agent_lock_reason(session: Option<&str>) -> Option<String> {
     let holder = pid::ancestor_named("claude")?;
     Some(lock::reason_for(
         holder,
-        &format!(
-            "claude worktree {}",
-            session.as_deref().unwrap_or("(no session)")
-        ),
+        &format!("claude worktree {}", session.unwrap_or("(no session)")),
     ))
 }
 
@@ -277,7 +277,7 @@ fn spawn_cleanup(dir: &Path) -> Result<()> {
 }
 
 /// Deletes `dir` once it can be, but only while it stays empty.
-fn cleanup_dir(dir: &Path) -> Result<()> {
+fn cleanup_dir(dir: &Path) {
     let start = Instant::now();
     let outcome = loop {
         if !dir.exists() {
@@ -297,7 +297,6 @@ fn cleanup_dir(dir: &Path) -> Result<()> {
         ..Default::default()
     };
     write_log("cleanup-dir", &log, &Ok(None));
-    Ok(())
 }
 
 /// `%LOCALAPPDATA%\grove\hook.log` on Windows; `$XDG_STATE_HOME/grove/hook.log` (default
