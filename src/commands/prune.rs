@@ -116,6 +116,7 @@ fn options(disposition: Disposition, no_hooks: bool, min_age: Duration) -> Remov
         min_age,
         merged_into: None,
         repair: false,
+        nested_scan: None,
     }
 }
 

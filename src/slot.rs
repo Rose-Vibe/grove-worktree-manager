@@ -54,30 +54,60 @@ pub fn created_at(admin_dir: &Path) -> Option<SystemTime> {
     std::fs::metadata(admin_dir).ok()?.modified().ok()
 }
 
-/// Exclusive lock on `<common dir>/grove.lock`, released on drop or process exit.
+/// In the git common dir, held while a removal claims a worktree. Separate from `grove.lock`, so a
+/// removal never waits for a creation's `git worktree add` (checkout, LFS, post-checkout hooks).
+pub const CLAIM_LOCK_FILE: &str = "grove-claim.lock";
+
+/// An exclusive lock on a file, released on drop or process exit.
 #[derive(Debug)]
-pub struct SlotLock {
+pub struct FileLock {
     file: File,
 }
 
-impl SlotLock {
-    pub fn acquire(common_dir: &Path) -> Result<SlotLock> {
-        let path = common_dir.join(LOCK_FILE);
+impl FileLock {
+    /// Says so on stderr when another process holds the lock, then waits for it.
+    pub fn acquire(path: &Path) -> Result<FileLock> {
         let file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(&path)
+            .open(path)
             .with_context(|| format!("opening {}", path.display()))?;
-        file.lock()
-            .with_context(|| format!("locking {}", path.display()))?;
-        Ok(SlotLock { file })
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                crate::ui::info(format!(
+                    "waiting for {} (held by another grove process)",
+                    path.display()
+                ));
+                file.lock()
+                    .with_context(|| format!("locking {}", path.display()))?;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
+        }
+        Ok(FileLock { file })
     }
 }
 
-impl Drop for SlotLock {
+impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
+    }
+}
+
+/// `<common dir>/grove.lock`, held across slot allocation, `git worktree add` and the slot write.
+#[derive(Debug)]
+pub struct SlotLock {
+    _lock: FileLock,
+}
+
+impl SlotLock {
+    pub fn acquire(common_dir: &Path) -> Result<SlotLock> {
+        Ok(SlotLock {
+            _lock: FileLock::acquire(&common_dir.join(LOCK_FILE))?,
+        })
     }
 }
 

@@ -19,7 +19,7 @@ use crate::merged::{Depth, Merged};
 use crate::paths::{self, Link};
 use crate::pid;
 use crate::plan::{Disposition, PlanAction};
-use crate::slot::SlotLock;
+use crate::slot::{self, FileLock};
 use crate::ui;
 use crate::wip::{self, WipResult};
 use crate::worktree::{self, LoadOptions, RepoState, Worktree};
@@ -123,6 +123,9 @@ pub struct Assessment {
     pub needs_repair: bool,
     pub lock: Option<LockReport>,
     pub merged: Option<Merged>,
+    /// The nested-repo walk's result; `None` when it didn't run.
+    #[serde(skip)]
+    pub nested_scan: Option<NestedScan>,
     #[serde(skip)]
     blocked: bool,
     #[serde(skip)]
@@ -141,6 +144,7 @@ impl Assessment {
             needs_repair: false,
             lock: None,
             merged: None,
+            nested_scan: None,
             blocked: false,
             kept: false,
         }
@@ -177,7 +181,13 @@ pub struct RemoveOptions {
     /// Run `git worktree repair` on the target when its `.git` file is gone (explicit `wt rm`
     /// only). Never applies to dry runs, which don't call [`remove`].
     pub repair: bool,
+    /// A nested-repo walk of the target already done by this command (`wt merge`'s pre-check),
+    /// used instead of walking it again.
+    pub nested_scan: Option<NestedScan>,
 }
+
+/// The nested repos the walk found, or why it couldn't finish.
+pub type NestedScan = std::result::Result<Vec<PathBuf>, String>;
 
 impl RemoveOptions {
     pub fn single(disposition: Disposition, no_hooks: bool) -> RemoveOptions {
@@ -189,6 +199,7 @@ impl RemoveOptions {
             min_age: Duration::ZERO,
             merged_into: None,
             repair: false,
+            nested_scan: None,
         }
     }
 
@@ -357,15 +368,29 @@ fn classify_with(
             }
         }
         if d != Disposition::Force {
-            let mut skip = wt.nested.clone();
-            skip.extend(worktree::submodule_paths(&wt.path)?);
-            for r in worktree::nested_repos(&wt.path, &skip)? {
-                let rel = paths::strip_prefix(&r, &wt.path).unwrap_or(r);
-                a.block(format!(
-                    "contains a nested git repo at {} that isn't a submodule; its history and files would be lost (a WIP commit saves only its commit id); pass --force to delete it",
-                    rel.display()
-                ));
+            let scan = match &opts.nested_scan {
+                Some(s) => s.clone(),
+                None => {
+                    let mut skip = wt.nested.clone();
+                    skip.extend(worktree::submodule_paths(&wt.path)?);
+                    worktree::nested_repos(&wt.path, &skip).map_err(|e| format!("{e:#}"))
+                }
+            };
+            match &scan {
+                Ok(found) => {
+                    for r in found {
+                        let rel = paths::strip_prefix(r, &wt.path).unwrap_or(r.clone());
+                        a.block(format!(
+                            "contains a nested git repo at {} that isn't a submodule; its history and files would be lost (a WIP commit saves only its commit id); pass --force to delete it",
+                            rel.display()
+                        ));
+                    }
+                }
+                Err(e) => a.block(format!(
+                    "couldn't search it for nested git repos ({e}); pass --force to delete it anyway"
+                )),
             }
+            a.nested_scan = Some(scan);
         }
     }
 
@@ -482,9 +507,9 @@ pub fn assess(
 /// over a stale lock), re-classifies it, and removes it only if the verdict is "remove" and,
 /// when `expected` is given (a confirmed plan), the plan entry is unchanged.
 ///
-/// The claim and classification run under the repo's `grove.lock`, so two grove processes
-/// can't both take over the same stale lock. With `opts.repair`, a target whose `.git` file is
-/// gone is repaired first.
+/// The claim runs under the repo's `grove-claim.lock`, so two grove processes can't both take
+/// over the same stale lock. Classification runs after the claim, outside that lock. With
+/// `opts.repair`, a target whose `.git` file is gone is repaired first.
 ///
 /// Changes the process cwd to the repo dir if it is inside the worktree.
 pub fn remove(
@@ -496,7 +521,7 @@ pub fn remove(
     let git = repo.git();
     let path_arg = paths::to_git_string(path);
     let common = git.rev_parse_path("--git-common-dir")?;
-    let guard = SlotLock::acquire(&common)?;
+    let guard = FileLock::acquire(&common.join(slot::CLAIM_LOCK_FILE))?;
     let light = LoadOptions {
         stale_pids: opts.stale_pids.clone(),
         only: Some(path.to_path_buf()),
@@ -566,6 +591,9 @@ pub fn remove(
         Some(LockKind::Stale) => claim(true),
         Some(_) => Err("it is locked".into()),
     };
+    // Once claimed, other removals see a live lock; classification (with its tree walk) needs
+    // no lock.
+    drop(guard);
     let claimed = claim_result.is_ok();
     let release = || {
         if claimed && holds_claim() {
@@ -630,8 +658,6 @@ pub fn remove(
             why: format!("grove could not lock it before removing ({e})"),
         });
     }
-    // Hooks can run for a long time; the worktree lock keeps others out from here on.
-    drop(guard);
 
     match execute(repo, &state, &wt, &a, opts) {
         Ok(Executed::Removed(r)) => Ok(Outcome::Removed(r)),
@@ -672,6 +698,47 @@ fn describe_change(planned: &PlanAction, now: &PlanAction) -> String {
     }
 }
 
+struct Head {
+    oid: Option<String>,
+    /// Short name; `None` when detached.
+    branch: Option<String>,
+}
+
+fn read_head(path: &Path) -> Result<Head> {
+    let git = Git::new(path).read_only();
+    let oid = git.resolve("HEAD")?;
+    let sym = git.output(["symbolic-ref", "-q", "HEAD"])?;
+    let branch = sym
+        .success()
+        .then(|| sym.stdout_text())
+        .and_then(|r| r.strip_prefix("refs/heads/").map(String::from));
+    Ok(Head { oid, branch })
+}
+
+/// Why HEAD now differs from when `wt` was classified, if it does. Under `--wip`, new commits on
+/// the branch it had checked out are fine: that branch keeps them. A detached HEAD that moved
+/// always counts, since nothing would keep the new commits.
+fn head_moved(wt: &Worktree, now: &Head, d: Disposition) -> Option<String> {
+    let was_branch = wt.branch.as_deref().filter(|_| !wt.detached);
+    let was = (wt.head.as_deref(), was_branch);
+    let is = (now.oid.as_deref(), now.branch.as_deref());
+    if was == is || (d == Disposition::Wip && was_branch.is_some() && is.1 == was_branch) {
+        return None;
+    }
+    let describe = |(oid, branch): (Option<&str>, Option<&str>)| {
+        let at = oid.map_or("an unborn HEAD".to_string(), |o| short(o).to_string());
+        match branch {
+            Some(b) => format!("branch {b} at {at}"),
+            None => format!("detached {at}"),
+        }
+    };
+    Some(format!(
+        "HEAD moved after it was checked (e.g. a before-worktree-remove hook committed): it was {}, now {}",
+        describe(was),
+        describe(is)
+    ))
+}
+
 /// Moves the process out of `dir` (to `to`) so the dir can be deleted.
 fn leave_dir(dir: &Path, to: &Path) {
     if let Ok(cwd) = std::env::current_dir()
@@ -683,7 +750,7 @@ fn leave_dir(dir: &Path, to: &Path) {
 
 enum Executed {
     Removed(Box<Removed>),
-    /// The status fingerprint changed after classification; nothing was removed.
+    /// The status or HEAD changed after classification; nothing was removed.
     Changed(String),
 }
 
@@ -709,6 +776,15 @@ fn execute(
     leave_dir(&wt.path, &repo.dir);
 
     let recheck = opts.disposition != Disposition::Force && wt.exists() && !a.broken;
+    let head = if recheck {
+        let now = read_head(&wt.path)?;
+        if let Some(why) = head_moved(wt, &now, opts.disposition) {
+            return Ok(Executed::Changed(why));
+        }
+        now.oid
+    } else {
+        wt.head.clone()
+    };
     let mut baseline = wt.status_fingerprint().map(String::from);
     let wip_branch = settings.wip_branch_for(&wt.wip_key());
     let label = wt.wip_key();
@@ -720,13 +796,7 @@ fn execute(
         if recheck {
             baseline = Some(worktree::read_status(&wt.path)?.fingerprint);
         }
-        wip::save(
-            &wt.path,
-            wt.head.as_deref(),
-            &wip_branch,
-            &label,
-            a.keep_head,
-        )?
+        wip::save(&wt.path, head.as_deref(), &wip_branch, &label, a.keep_head)?
     } else if a.keep_head {
         let head = wt
             .head
@@ -747,18 +817,21 @@ fn execute(
     env.wip_branch = wip.as_ref().map(|w| w.branch.clone());
 
     if recheck {
+        let saved = wip.as_ref().map_or(String::new(), |w| {
+            format!(
+                "; {} ({}) has the state before the change",
+                w.branch,
+                short(&w.commit)
+            )
+        });
         let now = worktree::read_status(&wt.path)?.fingerprint;
         if Some(&now) != baseline.as_ref() {
-            let saved = wip.as_ref().map_or(String::new(), |w| {
-                format!(
-                    "; {} ({}) has the state before the change",
-                    w.branch,
-                    short(&w.commit)
-                )
-            });
             return Ok(Executed::Changed(format!(
                 "its uncommitted changes changed after it was checked (e.g. by a before-worktree-remove hook){saved}"
             )));
+        }
+        if let Some(why) = head_moved(wt, &read_head(&wt.path)?, opts.disposition) {
+            return Ok(Executed::Changed(format!("{why}{saved}")));
         }
     }
 

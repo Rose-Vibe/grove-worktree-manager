@@ -201,6 +201,8 @@ main checkout is renamed too, inside it.
 - a blocking lock
 - a worktree registered outside the repo dir
 - initialized submodules in any checkout (their own unpushed work isn't checked)
+- a nested git repo in any checkout (ignored or not) that isn't a registered worktree or a
+  submodule
 - any repo-dir content besides the checkouts and `grove.repo.toml`, which the plan lists
 
 The plan also shows, without blocking, each checkout's count of ignored files (deleted with it) and
@@ -258,12 +260,20 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
 - Junctions and symlinks inside a worktree are unlinked before deletion; their targets are never
   touched.
 - Before removing anything, grove claims the worktree with
-  `git worktree lock --reason "grove pid <pid>: removing"` (under `<git common dir>\grove.lock`,
+  `git worktree lock --reason "grove pid <pid>: removing"` (under `<git common dir>\grove-claim.lock`,
   and checking the lock file holds its reason afterwards), then re-checks it. Concurrent removals
-  and agents therefore can't race it.
+  and agents therefore can't race it. The claim lock is separate from `grove.lock`, so a removal
+  never waits for a slow `wt new`.
+- When either lock file is held by another grove process, grove prints
+  `waiting for <lock file> (held by another grove process)` and waits.
+- The nested-repo search walks the whole worktree, ignored dirs included, without following links
+  or junctions. It runs outside both locks. If a dir can't be read, only that worktree is blocked
+  (prune keeps it), with the error in the reason.
 - Right before `git worktree remove`, after the before-worktree-remove hooks and any WIP commit,
-  grove re-reads the status. If it changed since the check (or since the WIP commit), nothing is
-  removed and the command exits 1. `--force` skips this.
+  grove re-reads the status and HEAD. If either changed since the check (or the status since the
+  WIP commit), nothing is removed and the command exits 1. Under `--wip`, new commits on the
+  branch the worktree had checked out are allowed, since that branch keeps them (and an unmerged
+  branch is never deleted). A detached HEAD that moved always aborts. `--force` skips this.
 
 ### Confirmation
 

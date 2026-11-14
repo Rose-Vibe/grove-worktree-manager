@@ -485,26 +485,26 @@ pub fn merge(ctx: &Context, global: &GlobalArgs, req: &MergeRequest) -> Result<(
     };
 
     let remove_after = !req.keep && settings.merge.remove;
-    let opts = RemoveOptions {
+    let mut opts = RemoveOptions {
         merged_into: Some(into.clone()),
         ..RemoveOptions::single(Disposition::None, req.no_hooks)
     };
-    if remove_after
-        && let Some((_, a)) = remove::assess(repo, &wt.path, &opts)?
-        && a.verdict != Verdict::Remove
-    {
-        if !global.json
-            && let Some(l) = &a.lock
-        {
-            for line in l.lines() {
-                ui::info(format!("  {line}"));
+    if remove_after && let Some((_, a)) = remove::assess(repo, &wt.path, &opts)? {
+        if a.verdict != Verdict::Remove {
+            if !global.json
+                && let Some(l) = &a.lock
+            {
+                for line in l.lines() {
+                    ui::info(format!("  {line}"));
+                }
             }
+            let mut err = blocked(&a);
+            if let Some(GroveError::Blocked { reasons }) = err.downcast_mut::<GroveError>() {
+                reasons.push("nothing was merged; pass --keep to merge without removing".into());
+            }
+            return Err(err);
         }
-        let mut err = blocked(&a);
-        if let Some(GroveError::Blocked { reasons }) = err.downcast_mut::<GroveError>() {
-            reasons.push("nothing was merged; pass --keep to merge without removing".into());
-        }
-        return Err(err);
+        opts.nested_scan = a.nested_scan;
     }
 
     let mut out = MergeOutput {

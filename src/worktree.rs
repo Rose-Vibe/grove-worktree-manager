@@ -763,30 +763,71 @@ pub fn initialized_submodules(root: &Path, git_dir: Option<&Path>) -> Result<Vec
     Ok(out)
 }
 
-/// Dirs strictly below `root` that hold a `.git` file or dir, other than those in `skip`. Links
-/// aren't followed, and nothing below a found repo or a skipped dir is searched.
+/// Dirs strictly below `root` holding a `.git` entry of any type, other than those in `skip`.
+/// Links and other reparse points aren't followed, and nothing below a found repo or a skipped
+/// dir is searched. Entries that vanish mid-walk are skipped; any other io error ends the walk.
 pub fn nested_repos(root: &Path, skip: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut found = Vec::new();
-    let mut it = walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .min_depth(1)
-        .into_iter();
-    while let Some(entry) = it.next() {
-        let entry = entry.with_context(|| format!("searching {}", root.display()))?;
-        if !entry.file_type().is_dir() {
+    let mut stack = vec![root.to_path_buf()];
+    let mut children = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+        };
+        let mut has_git = false;
+        children.clear();
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if gone(&e) => continue,
+                Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+            };
+            if entry.file_name() == ".git" {
+                has_git = true;
+                continue;
+            }
+            match is_plain_dir(&entry) {
+                Ok(true) => children.push(entry.path()),
+                Ok(false) => {}
+                Err(e) if gone(&e) => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("reading {}", entry.path().display()));
+                }
+            }
+        }
+        if has_git && dir != root {
+            found.push(dir);
             continue;
         }
-        let p = entry.path();
-        if entry.file_name() == ".git" || skip.iter().any(|s| paths::eq(s, p)) {
-            it.skip_current_dir();
-            continue;
-        }
-        if p.join(".git").symlink_metadata().is_ok() {
-            found.push(p.to_path_buf());
-            it.skip_current_dir();
-        }
+        stack.extend(
+            children
+                .drain(..)
+                .filter(|c| !skip.iter().any(|s| paths::eq(s, c))),
+        );
     }
+    found.sort();
     Ok(found)
+}
+
+/// A real directory, not a link, junction or other reparse point. Uses only the data the
+/// directory listing already returned.
+fn is_plain_dir(entry: &std::fs::DirEntry) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const DIRECTORY: u32 = 0x10;
+        const REPARSE_POINT: u32 = 0x400;
+        // Cheap on Windows: filled from the FindNextFile data.
+        let attrs = entry.metadata()?.file_attributes();
+        Ok(attrs & DIRECTORY != 0 && attrs & REPARSE_POINT == 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(entry.file_type()?.is_dir())
+    }
 }
 
 /// Whether `wt`'s branch (or detached HEAD) is merged into its base.

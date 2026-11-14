@@ -778,6 +778,7 @@ fn assess_removal(repo: &Repo, force: bool) -> Result<RemovePlan> {
     let mut locks = Vec::new();
     let mut ignored = Vec::new();
     let mut fingerprint = String::new();
+    let registered: Vec<PathBuf> = state.worktrees.iter().map(|w| w.path.clone()).collect();
 
     for wt in &state.worktrees {
         let p = wt.path.display();
@@ -842,6 +843,22 @@ fn assess_removal(repo: &Repo, force: bool) -> Result<RemovePlan> {
                     "{p} has initialized submodule(s) {}, whose commits and changes grove doesn't check",
                     subs.join(", ")
                 ));
+            }
+            let mut skip = registered.clone();
+            skip.extend(worktree::submodule_paths(&wt.path)?);
+            match worktree::nested_repos(&wt.path, &skip) {
+                Ok(found) => {
+                    for r in found {
+                        let rel = paths::strip_prefix(&r, &wt.path).unwrap_or(r);
+                        blocks.push(format!(
+                            "{p} contains a nested git repo at {} that isn't a submodule; its history and files would be lost",
+                            rel.display()
+                        ));
+                    }
+                }
+                Err(e) => blocks.push(format!(
+                    "{p} couldn't be searched for nested git repos ({e:#})"
+                )),
             }
             ignored.push(IgnoredCount {
                 checkout: wt.path.clone(),

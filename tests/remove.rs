@@ -1352,3 +1352,214 @@ fn unedited_or_absent_flagged_files_are_clean() {
     env.grove(&repo).args(["wt", "rm", "c"]).assert().success();
     assert_gone(&env, &repo, &c);
 }
+
+#[test]
+fn removal_aborts_when_before_hooks_move_head() {
+    let env = TestEnv::new();
+    let repo = env.repo_with_config(
+        &env.dir,
+        "alpha",
+        "[hooks]\nbefore-worktree-remove = ['echo \"$GROVE_WORKTREE_NAME\" > hook.txt && git add hook.txt && git commit -qm agentwork']\n",
+    );
+    let subject = |wt: &Path| env.git(wt, &["log", "-1", "--format=%s"]);
+
+    // Detached: nothing would keep the new commit.
+    for (name, args) in [("d", vec![]), ("dw", vec!["--wip"])] {
+        let wt = new_wt(&env, &repo, name);
+        env.git(&wt, &["checkout", "-q", "--detach"]);
+        env.grove(&repo)
+            .args(["wt", "rm", name])
+            .args(&args)
+            .assert()
+            .code(1)
+            .stderr(contains("HEAD moved"));
+        assert!(registered(&env, &repo, &wt));
+        assert_eq!(subject(&wt), "agentwork");
+        assert!(!env.admin_dir(&wt).join("locked").exists());
+    }
+
+    // On a branch: the default disposition aborts too, --wip keeps the commit on the branch.
+    let b = new_wt(&env, &repo, "b");
+    env.grove(&repo)
+        .args(["wt", "rm", "b"])
+        .assert()
+        .code(1)
+        .stderr(contains("HEAD moved"));
+    assert!(registered(&env, &repo, &b));
+    let bw = new_wt(&env, &repo, "bw");
+    env.grove(&repo)
+        .args(["wt", "rm", "bw", "--wip"])
+        .assert()
+        .success()
+        .stderr(contains("kept branch bw"));
+    assert_gone(&env, &repo, &bw);
+    let main = env.main_of(&repo);
+    assert_eq!(
+        env.git(&main, &["log", "-1", "--format=%s", "bw"]),
+        "agentwork"
+    );
+}
+
+fn hold_lock(path: &Path) -> fs::File {
+    let f = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .unwrap();
+    f.lock().unwrap();
+    f
+}
+
+/// Runs `cmd`, checks it is still waiting after a moment, then releases `held`.
+fn run_after_release(mut cmd: std::process::Command, held: fs::File) -> std::process::Output {
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let waiting = child.try_wait().unwrap().is_none();
+    drop(held);
+    let out = child.wait_with_output().unwrap();
+    assert!(waiting, "didn't wait for the lock: {}", stderr_of(&out));
+    out
+}
+
+#[test]
+fn waiting_for_a_held_lock_is_announced() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let common = env.main_of(&repo).join(".git");
+    let a = new_wt(&env, &repo, "a");
+
+    let held = hold_lock(&common.join("grove-claim.lock"));
+    let mut rm = env.grove_std(&repo);
+    rm.args(["wt", "rm", "a"]);
+    let out = run_after_release(rm, held);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("waiting for") && err.contains("grove-claim.lock"),
+        "{err}"
+    );
+    assert_gone(&env, &repo, &a);
+
+    let held = hold_lock(&common.join("grove.lock"));
+    let mut new = env.grove_std(&repo);
+    new.args(["wt", "new", "b", "--no-fetch"]);
+    let out = run_after_release(new, held);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("waiting for") && err.contains("grove.lock"),
+        "{err}"
+    );
+}
+
+#[test]
+fn removal_does_not_wait_for_a_slow_creation() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    let small = new_wt(&env, &repo, "small");
+    let hook = main.join(".git").join("hooks").join("post-checkout");
+    env.write(&hook, "#!/bin/sh\nsleep 8\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut slow = env
+        .grove_std(&repo)
+        .args(["wt", "new", "slow", "--no-fetch"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    // `wt new` holds grove.lock from before `git worktree add` until after the hook.
+    while !repo.join("worktrees").join("slow").join(".git").exists() {
+        assert!(started.elapsed().as_secs() < 30, "wt new never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let out = env
+        .grove(&repo)
+        .args(["wt", "rm", "small"])
+        .output()
+        .unwrap();
+    let still_creating = slow.try_wait().unwrap().is_none();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(
+        !stderr_of(&out).contains("waiting for"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(still_creating, "wt rm waited for wt new to finish");
+    assert_gone(&env, &repo, &small);
+    assert!(slow.wait().unwrap().success());
+}
+
+/// Denies everyone listing `dir` until dropped.
+#[cfg(windows)]
+struct Unlistable(PathBuf);
+
+#[cfg(windows)]
+impl Unlistable {
+    fn new(dir: &Path) -> Unlistable {
+        let out = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/deny", "*S-1-1-0:(RD)"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        Unlistable(dir.to_path_buf())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Unlistable {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("icacls")
+            .arg(&self.0)
+            .args(["/remove:d", "*S-1-1-0"])
+            .output();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn nested_repo_search_errors_block_only_that_target() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    env.commit_file(&main, ".gitignore", "private/\nlink/\n", "ignores");
+    let a = new_wt(&env, &repo, "a");
+    let w = new_wt(&env, &repo, "w");
+
+    // A junction to another repo is not followed, so it isn't a nested repo.
+    let other = env.main_of(&env.repo(&env.dir, "other"));
+    assert!(make_dir_link(&other, &a.join("link")));
+
+    let private = w.join("private");
+    fs::create_dir_all(private.join("inner")).unwrap();
+    let _deny = Unlistable::new(&private);
+    assert!(fs::read_dir(&private).is_err());
+
+    env.grove(&repo)
+        .args(["wt", "rm", "w", "--dry-run"])
+        .assert()
+        .code(4)
+        .stderr(contains("couldn't search it for nested git repos"));
+    let out = prune(&env, &repo, &["--yes"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("couldn't search it"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_gone(&env, &repo, &a);
+    assert!(other.join(".git").exists());
+    assert!(w.exists() && registered(&env, &repo, &w));
+}
