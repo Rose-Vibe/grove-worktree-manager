@@ -33,16 +33,11 @@ fn assert_gone(env: &TestEnv, repo: &Path, wt: &Path) {
     );
 }
 
-/// A pid that has exited.
+/// A pid no process can have: Windows pids are multiples of 4, and it exceeds Unix pid_max.
+/// (The pid of an exited child is not safe: Windows recycles pids within milliseconds under
+/// load, so a "dead" pid can briefly read as alive.)
 fn dead_pid() -> u32 {
-    let mut child = std::process::Command::new("git")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
+    999_999_999
 }
 
 fn lock_with(env: &TestEnv, repo: &Path, wt: &Path, reason: &str) {
@@ -309,7 +304,7 @@ fn live_and_no_pid_locks_block_even_force_with_lock_report() {
         .args(["wt", "rm", "live", "--force"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(out.status.code(), Some(4), "{}", stderr_of(&out));
     let err = stderr_of(&out);
     let lock_file = env.admin_dir(&live).join("locked");
     assert!(err.contains(&lock_file.display().to_string()), "{err}");
@@ -381,7 +376,7 @@ fn rows_combine_and_blocks_win() {
         .args(["wt", "rm", "a", "--dry-run", "--json"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(out.status.code(), Some(4), "{}", stderr_of(&out));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let reasons: Vec<&str> = v["assessment"]["reasons"]
         .as_array()
@@ -414,7 +409,7 @@ fn rows_combine_and_blocks_win() {
         .args(["wt", "rm", "b", "--force", "--json"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(out.status.code(), Some(4), "{}", stderr_of(&out));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let lock = &v["assessment"]["lock"];
     assert_eq!(lock["pid"], std::process::id());
@@ -523,7 +518,7 @@ fn prune_min_age() {
         .args(["wt", "prune", "--yes"])
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(out.status.success(), "{}", stderr_of(&out));
     assert!(stderr_of(&out).contains("younger than the minimum age (10m)"));
     assert!(y.exists());
     for args in [vec!["--wip"], vec!["--force"]] {
@@ -790,12 +785,12 @@ fn confirmation_flow_and_token_invalidation() {
     let m = new_wt(&env, &repo, "m");
 
     let out = prune(&env, &repo, &[]);
-    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
     assert!(stderr_of(&out).contains("--confirm"));
     assert!(m.exists());
 
     let out = prune(&env, &repo, &["--dry-run"]);
-    assert!(out.status.success());
+    assert!(out.status.success(), "{}", stderr_of(&out));
     assert!(m.exists());
 
     let token = json_token(&env, &repo);

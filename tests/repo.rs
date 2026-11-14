@@ -469,7 +469,7 @@ fn remove_confirmation_flow_and_hooks() {
     assert!(repo.is_dir());
 
     let out = remove(&env, &root, &["alpha", "--confirm", "0000000000"]);
-    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
     assert!(repo.is_dir());
 
     // Run from inside the repo: grove must leave it first.

@@ -464,22 +464,25 @@ pub fn remove(
 
     let pre_lock = before.lock.clone();
     let claim_reason = lock::reason_for(std::process::id(), "removing");
-    let claim = |unlock_first: bool| -> bool {
-        if unlock_first
-            && !git
-                .output(["worktree", "unlock", &path_arg])
-                .is_ok_and(|o| o.success())
-        {
-            return false;
+    let run = |args: &[&str]| -> Result<(), String> {
+        match git.output(args) {
+            Ok(o) if o.success() => Ok(()),
+            Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            Err(e) => Err(format!("{e:#}")),
         }
-        git.output(["worktree", "lock", "--reason", &claim_reason, &path_arg])
-            .is_ok_and(|o| o.success())
     };
-    let claimed = match pre_lock.as_ref().map(|l| l.kind) {
+    let claim = |unlock_first: bool| -> Result<(), String> {
+        if unlock_first {
+            run(&["worktree", "unlock", &path_arg])?;
+        }
+        run(&["worktree", "lock", "--reason", &claim_reason, &path_arg])
+    };
+    let claim_result = match pre_lock.as_ref().map(|l| l.kind) {
         None => claim(false),
         Some(LockKind::Stale) => claim(true),
-        Some(_) => false,
+        Some(_) => Err("it is locked".into()),
     };
+    let claimed = claim_result.is_ok();
     let release = || {
         if claimed {
             let _ = git.output(["worktree", "unlock", &path_arg]);
@@ -501,7 +504,15 @@ pub fn remove(
         });
     };
     let mut wt = wt.clone();
+    let same_lock = |now: &Option<LockInfo>, then: &Option<LockInfo>| match (now, then) {
+        (Some(n), Some(t)) => n.reason == t.reason,
+        _ => false,
+    };
     if claimed && wt.lock.as_ref().is_some_and(|l| l.reason == claim_reason) {
+        wt.lock = pre_lock;
+    } else if !claimed && same_lock(&wt.lock, &pre_lock) {
+        // Liveness is re-read on every load, and a pid can exit (or be recycled) in between.
+        // The claim decision was made on the first reading, so classify with it too.
         wt.lock = pre_lock;
     }
     let a = match classify(repo, &wt, opts, SystemTime::now()) {
@@ -529,10 +540,10 @@ pub fn remove(
             assessment: a,
         });
     }
-    if !claimed {
+    if let Err(e) = claim_result {
         return Ok(Outcome::Changed {
             path: path.to_path_buf(),
-            why: "another process locked it while grove was claiming it".into(),
+            why: format!("grove could not lock it before removing ({e})"),
         });
     }
 

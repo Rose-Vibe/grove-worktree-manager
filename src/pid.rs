@@ -128,8 +128,9 @@ mod tests {
             .unwrap();
         let pid = child.id();
         child.wait().unwrap();
-        // The pid may be reused in theory, but not within this window in practice.
+        // `child` still holds its handle, so Windows can't recycle the pid yet.
         assert!(!is_alive(pid));
+        drop(child);
         assert!(!is_alive(u32::MAX - 1));
     }
 

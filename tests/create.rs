@@ -388,7 +388,7 @@ fn checkout_local_remote_and_already_checked_out() {
         .args(["wt", "checkout", "main"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
     assert!(same_path(
         Path::new(String::from_utf8_lossy(&out.stdout).trim()),
         &main

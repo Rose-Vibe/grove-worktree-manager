@@ -59,7 +59,7 @@ fn merge_mode_creates_a_merge_commit() {
         .args(["wt", "merge", "feat", "--ff-only"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
     assert!(stderr_of(&out).contains("--merge"), "{}", stderr_of(&out));
     assert_eq!(rev(&env, &repo, "main"), moved);
     assert!(wt.exists());
