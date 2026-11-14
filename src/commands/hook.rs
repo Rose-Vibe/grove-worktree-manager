@@ -45,8 +45,9 @@ pub fn run(cmd: &HookCommand) -> Result<()> {
     let mut log = LogLine::default();
     let result = (|| -> Result<Option<PathBuf>> {
         let raw = std::io::read_to_string(std::io::stdin()).context("reading stdin")?;
-        let input: Map<String, Value> =
-            serde_json::from_str(&raw).context("hook input on stdin is not a JSON object")?;
+        // PowerShell with a UTF-8 $OutputEncoding prefixes piped input with a BOM.
+        let input: Map<String, Value> = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .context("hook input on stdin is not a JSON object")?;
         log.keys = input.keys().cloned().collect();
         log.session = opt_field(&input, "session_id").unwrap_or_default();
         log.cwd = opt_field(&input, "cwd").unwrap_or_default();

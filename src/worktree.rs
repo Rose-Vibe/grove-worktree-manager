@@ -787,7 +787,7 @@ pub fn nested_repos(root: &Path, skip: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
             };
             if entry.file_name() == ".git" {
-                has_git = true;
+                has_git = !dangling_gitfile(&entry.path());
                 continue;
             }
             // On Windows the type comes from the directory listing; no extra syscall.
@@ -812,6 +812,26 @@ pub fn nested_repos(root: &Path, skip: &[PathBuf]) -> Result<Vec<PathBuf>> {
     }
     found.sort();
     Ok(found)
+}
+
+/// A `.git` *file* whose `gitdir:` target doesn't exist. No repo lives there, so deleting the
+/// dir loses only its plain files; package managers (e.g. wally) vendor submodule checkouts with
+/// such files. Anything unreadable or in another format counts as a real repo.
+fn dangling_gitfile(dot_git: &Path) -> bool {
+    let Ok(meta) = dot_git.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(dot_git) else {
+        return false;
+    };
+    let Some(target) = text.trim().strip_prefix("gitdir:").map(str::trim) else {
+        return false;
+    };
+    let parent = dot_git.parent().unwrap_or(Path::new("."));
+    !parent.join(target).exists()
 }
 
 /// Whether `wt`'s branch (or detached HEAD) is merged into its base.
@@ -856,6 +876,44 @@ mod tests {
     use super::*;
     use crate::discover::Selection;
     use crate::testutil::TempRepo;
+
+    #[test]
+    fn dangling_gitfiles_are_not_nested_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // wally-style vendored submodule: gitdir points at a modules dir that doesn't exist.
+        let vendored = root
+            .join("Packages")
+            .join("pkg")
+            .join("modules")
+            .join("testez");
+        std::fs::create_dir_all(&vendored).unwrap();
+        std::fs::write(
+            vendored.join(".git"),
+            "gitdir: ../../.git/modules/modules/testez\n",
+        )
+        .unwrap();
+        // A gitfile whose target exists is a real checkout.
+        let target = root.join("admin");
+        std::fs::create_dir_all(&target).unwrap();
+        let linked = root.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: ../admin\n").unwrap();
+        // A gitfile in an unknown format is treated as real.
+        let odd = root.join("odd");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(odd.join(".git"), "something else\n").unwrap();
+        // A real repo below a dangling gitfile is still found.
+        let inner = vendored.join("inner");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+
+        let found = nested_repos(root, &[]).unwrap();
+        assert_eq!(found, {
+            let mut v = vec![inner, linked, odd];
+            v.sort();
+            v
+        });
+    }
 
     #[test]
     fn parses_porcelain_records() {

@@ -244,6 +244,8 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
 | foreign worktree | never pruned | never pruned | never pruned |
 | main checkout | never | never | never |
 
+- A nested `.git` *file* whose `gitdir:` target doesn't exist isn't a repo and doesn't block. Wally
+  and other package managers vendor submodule checkouts with such files.
 - `prune --force` never discards unmerged work; that takes `wt rm --force <name>`.
 - Removing a worktree never deletes an unmerged branch.
 - WIP commits use a temporary index. The worktree, its index and HEAD are untouched, no commit

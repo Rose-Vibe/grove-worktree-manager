@@ -44,6 +44,26 @@ fn remove(env: &TestEnv, path: &Path) -> std::process::Output {
     )
 }
 
+#[test]
+fn input_with_a_utf8_bom_is_accepted() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    let json = serde_json::json!({ "name": "bom", "cwd": main, "session_id": "s1" });
+    let out = env
+        .grove(&env.outside())
+        .args(["hook", "worktree-create"])
+        .write_stdin(format!("\u{feff}{json}\r\n"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(same_path(
+        Path::new(stdout.trim()),
+        &repo.join("worktrees").join("bom")
+    ));
+}
+
 fn branch_exists(env: &TestEnv, main: &Path, branch: &str) -> bool {
     !env.git(main, &["branch", "--list", branch]).is_empty()
 }
