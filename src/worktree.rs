@@ -1,0 +1,651 @@
+//! The worktree model: `git worktree list --porcelain -z` plus per-worktree state read from
+//! admin dirs and git.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+
+use crate::discover::Repo;
+use crate::git::Git;
+use crate::lock::LockInfo;
+use crate::merged::{self, Depth, Merged};
+use crate::plan;
+use crate::{paths, slot};
+
+/// One record of `git worktree list --porcelain -z`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawWorktree {
+    pub path: PathBuf,
+    /// `None` for an unborn HEAD (all zeros) or a bare entry.
+    pub head: Option<String>,
+    /// Full ref, e.g. `refs/heads/main`.
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    /// Lock reason (possibly empty) when locked.
+    pub locked: Option<String>,
+    /// Prunable reason when prunable.
+    pub prunable: Option<String>,
+}
+
+pub fn parse_porcelain(bytes: &[u8]) -> Vec<RawWorktree> {
+    let mut out = Vec::new();
+    let mut cur: Option<RawWorktree> = None;
+    for field in bytes.split(|b| *b == 0) {
+        if field.is_empty() {
+            if let Some(wt) = cur.take() {
+                out.push(wt);
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(field);
+        let (label, value) = match text.split_once(' ') {
+            Some((l, v)) => (l, Some(v)),
+            None => (&text[..], None),
+        };
+        if label == "worktree" {
+            if let Some(wt) = cur.take() {
+                out.push(wt);
+            }
+            cur = Some(RawWorktree {
+                path: paths::normalize(Path::new(value.unwrap_or_default())),
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some(wt) = cur.as_mut() else { continue };
+        match label {
+            "HEAD" => {
+                wt.head = value
+                    .filter(|v| !v.bytes().all(|b| b == b'0'))
+                    .map(String::from)
+            }
+            "branch" => wt.branch = value.map(String::from),
+            "detached" => wt.detached = true,
+            "bare" => wt.bare = true,
+            "locked" => wt.locked = Some(value.unwrap_or_default().to_string()),
+            "prunable" => wt.prunable = Some(value.unwrap_or_default().to_string()),
+            _ => {}
+        }
+    }
+    if let Some(wt) = cur {
+        out.push(wt);
+    }
+    out
+}
+
+pub fn list_raw(git: &Git) -> Result<Vec<RawWorktree>> {
+    Ok(parse_porcelain(&git.run([
+        "worktree",
+        "list",
+        "--porcelain",
+        "-z",
+    ])?))
+}
+
+/// A linked worktree's admin dir (`<common dir>/worktrees/<id>`) and the worktree path its
+/// `gitdir` file points at.
+#[derive(Debug, Clone)]
+pub struct AdminDir {
+    pub id: String,
+    pub dir: PathBuf,
+    pub worktree: Option<PathBuf>,
+}
+
+/// Maps worktree paths to admin dirs by reading each `gitdir` file, since ids need not match
+/// dir names (collisions, `git worktree move`).
+pub fn admin_dirs(common_dir: &Path) -> Result<Vec<AdminDir>> {
+    Ok(slot::scan(common_dir)?
+        .into_iter()
+        .map(|e| AdminDir {
+            worktree: read_gitdir(&e.admin_dir),
+            id: e.id,
+            dir: e.admin_dir,
+        })
+        .collect())
+}
+
+fn read_gitdir(admin_dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(admin_dir.join("gitdir")).ok()?;
+    let target = paths::normalize(Path::new(text.trim()));
+    // Relative mode stores the path relative to the admin dir.
+    let dot_git = paths::absolutize(&target, admin_dir);
+    dot_git.parent().map(Path::to_path_buf)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Operation {
+    Merge,
+    Rebase,
+    Am,
+    CherryPick,
+    Revert,
+    Sequencer,
+    Bisect,
+}
+
+impl Operation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Operation::Merge => "merge",
+            Operation::Rebase => "rebase",
+            Operation::Am => "am",
+            Operation::CherryPick => "cherry-pick",
+            Operation::Revert => "revert",
+            Operation::Sequencer => "sequencer",
+            Operation::Bisect => "bisect",
+        }
+    }
+}
+
+/// Detects an in-progress operation from marker files in a checkout's git dir (status porcelain
+/// doesn't report these).
+pub fn detect_operation(git_dir: &Path) -> Option<Operation> {
+    let has = |name: &str| git_dir.join(name).exists();
+    if has("rebase-merge") {
+        return Some(Operation::Rebase);
+    }
+    if has("rebase-apply") {
+        return Some(if has("rebase-apply/applying") {
+            Operation::Am
+        } else {
+            Operation::Rebase
+        });
+    }
+    if has("MERGE_HEAD") {
+        return Some(Operation::Merge);
+    }
+    if has("CHERRY_PICK_HEAD") {
+        return Some(Operation::CherryPick);
+    }
+    if has("REVERT_HEAD") {
+        return Some(Operation::Revert);
+    }
+    if has("sequencer") {
+        return Some(Operation::Sequencer);
+    }
+    if has("BISECT_LOG") || has("BISECT_START") {
+        return Some(Operation::Bisect);
+    }
+    None
+}
+
+/// The branch being rebased, which porcelain reports as `detached`.
+pub fn rebase_branch(git_dir: &Path) -> Option<String> {
+    ["rebase-merge/head-name", "rebase-apply/head-name"]
+        .iter()
+        .find_map(|f| std::fs::read_to_string(git_dir.join(f)).ok())
+        .and_then(|s| s.trim().strip_prefix("refs/heads/").map(String::from))
+}
+
+/// Number of entries in `status --porcelain=v2 -z` output (renames and copies count once).
+pub fn count_status_entries(raw: &[u8]) -> usize {
+    let mut count = 0;
+    let mut skip_next = false;
+    for field in raw.split(|b| *b == 0) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if field.is_empty() || field.starts_with(b"#") {
+            continue;
+        }
+        if field.starts_with(b"2 ") {
+            skip_next = true;
+        }
+        count += 1;
+    }
+    count
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Worktree {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_main: bool,
+    /// Outside the repo's worktrees dir. Never a prune target.
+    pub foreign: bool,
+    pub head: Option<String>,
+    /// Short branch name. For a detached worktree mid-rebase, the branch being rebased.
+    pub branch: Option<String>,
+    pub detached: bool,
+    /// The checkout's git dir: the common dir for main, `<common>/worktrees/<id>` otherwise.
+    pub git_dir: Option<PathBuf>,
+    pub id: Option<String>,
+    pub lock: Option<LockInfo>,
+    pub prunable: Option<String>,
+    pub slot: Option<u32>,
+    /// Unix seconds.
+    pub created_at: Option<u64>,
+    pub in_progress: Option<Operation>,
+    /// Only filled when status was requested and the dir exists.
+    pub status: Option<Status>,
+    pub merged: Option<Merged>,
+    /// The worktree's `wip/` branch, if it exists.
+    pub wip_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Status {
+    /// Changed, staged and untracked entries.
+    pub dirty: usize,
+    /// [`plan::fingerprint`] of the raw status output.
+    pub fingerprint: String,
+}
+
+impl Worktree {
+    pub fn exists(&self) -> bool {
+        self.path.is_dir()
+    }
+
+    /// Seconds since creation.
+    pub fn age_secs(&self, now: SystemTime) -> Option<u64> {
+        let created = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(self.created_at?);
+        Some(now.duration_since(created).unwrap_or_default().as_secs())
+    }
+
+    /// The `{branch}` value for `wip.branch`: the branch, or `detached-<name>`.
+    pub fn wip_key(&self) -> String {
+        match &self.branch {
+            Some(b) if !self.detached => b.clone(),
+            _ => format!("detached-{}", self.name),
+        }
+    }
+
+    /// Flags as shown by `ls`.
+    pub fn flags(&self) -> Vec<String> {
+        let mut f = Vec::new();
+        if self.is_main {
+            f.push("main".into());
+        }
+        if self.foreign {
+            f.push("foreign".into());
+        }
+        if let Some(s) = &self.status
+            && s.dirty > 0
+        {
+            f.push(format!("dirty:{}", s.dirty));
+        }
+        if let Some(m) = &self.merged {
+            f.push(format!("merged({})", m.rule.as_str()));
+        }
+        if let Some(l) = &self.lock {
+            f.push(l.flag().into());
+        }
+        if let Some(op) = self.in_progress {
+            f.push(op.as_str().into());
+        }
+        if self.prunable.is_some() {
+            f.push("prunable".into());
+        }
+        if self.wip_branch.is_some() {
+            f.push("wip-branch".into());
+        }
+        f
+    }
+
+    pub fn status_fingerprint(&self) -> Option<&str> {
+        self.status.as_ref().map(|s| s.fingerprint.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Run `git status` in each existing worktree.
+    pub status: bool,
+    /// Merged detection depth; `None` skips it.
+    pub merged: Option<Depth>,
+    /// Pids whose locks count as stale (hook mode).
+    pub stale_pids: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoState {
+    pub common_dir: PathBuf,
+    /// Main checkout first.
+    pub worktrees: Vec<Worktree>,
+    pub branches: BTreeSet<String>,
+}
+
+impl RepoState {
+    pub fn load(repo: &Repo, opts: &LoadOptions) -> Result<RepoState> {
+        repo.ensure_main_exists()?;
+        let git = repo.git();
+        let common_dir = git.rev_parse_path("--git-common-dir")?;
+        let raw = list_raw(&git)?;
+        let admins = admin_dirs(&common_dir)?;
+        let branches = local_branches(&git)?;
+        let settings = repo.settings();
+
+        let main_branch = raw
+            .first()
+            .and_then(|r| r.branch.as_deref())
+            .and_then(|b| b.strip_prefix("refs/heads/"))
+            .map(String::from);
+
+        let mut worktrees = Vec::new();
+        for (i, r) in raw.iter().enumerate() {
+            if r.bare {
+                continue;
+            }
+            let is_main = i == 0;
+            let admin = if is_main {
+                None
+            } else {
+                admins
+                    .iter()
+                    .find(|a| a.worktree.as_deref().is_some_and(|w| paths::eq(w, &r.path)))
+            };
+            let git_dir = if is_main {
+                Some(common_dir.clone())
+            } else {
+                admin.map(|a| a.dir.clone())
+            };
+            let name = if is_main {
+                repo.main
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                r.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            let foreign = !is_main
+                && !r
+                    .path
+                    .parent()
+                    .is_some_and(|p| paths::eq(p, &repo.worktrees_dir));
+            let in_progress = git_dir.as_deref().and_then(detect_operation);
+            let mut branch = r
+                .branch
+                .as_deref()
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+            if branch.is_none() && r.detached {
+                branch = git_dir.as_deref().and_then(rebase_branch);
+            }
+            let lock = r.locked.as_deref().map(|reason| {
+                LockInfo::classify(
+                    reason,
+                    git_dir.as_ref().map(|d| d.join("locked")),
+                    &opts.stale_pids,
+                )
+            });
+            let slot = if is_main {
+                Some(0)
+            } else {
+                git_dir.as_deref().and_then(slot::read_slot)
+            };
+            let created_at = if is_main {
+                None
+            } else {
+                git_dir.as_deref().and_then(slot::created_at).map(|t| {
+                    t.duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                })
+            };
+
+            let mut wt = Worktree {
+                name,
+                path: r.path.clone(),
+                is_main,
+                foreign,
+                head: r.head.clone(),
+                branch,
+                detached: r.detached,
+                git_dir,
+                id: admin.map(|a| a.id.clone()),
+                lock,
+                prunable: r.prunable.clone(),
+                slot,
+                created_at,
+                in_progress,
+                status: None,
+                merged: None,
+                wip_branch: None,
+            };
+            let wip = settings.wip_branch_for(&wt.wip_key());
+            if branches.contains(&wip) {
+                wt.wip_branch = Some(wip);
+            }
+            if opts.status && wt.exists() {
+                wt.status = Some(read_status(&wt.path)?);
+            }
+            if let Some(depth) = opts.merged
+                && !is_main
+            {
+                wt.merged = merged_for(&git, &wt, main_branch.as_deref(), repo, depth)?;
+            }
+            worktrees.push(wt);
+        }
+        // git lists linked worktrees in admin-dir enumeration order, which isn't stable.
+        if worktrees.len() > 1 {
+            worktrees[1..].sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+        }
+        Ok(RepoState {
+            common_dir,
+            worktrees,
+            branches,
+        })
+    }
+
+    pub fn main(&self) -> &Worktree {
+        &self.worktrees[0]
+    }
+
+    /// The checkout containing `path` (deepest match wins, so a worktree nested under the main
+    /// checkout is found).
+    pub fn containing(&self, path: &Path) -> Option<&Worktree> {
+        self.worktrees
+            .iter()
+            .filter(|w| paths::starts_with(path, &w.path))
+            .max_by_key(|w| w.path.components().count())
+    }
+
+    /// A worktree by dir name (case-insensitive), then by slot number.
+    pub fn find(&self, name: &str) -> Option<&Worktree> {
+        self.worktrees
+            .iter()
+            .find(|w| paths::name_eq(&w.name, name))
+            .or_else(|| {
+                let slot: u32 = name.parse().ok()?;
+                self.worktrees.iter().find(|w| w.slot == Some(slot))
+            })
+    }
+}
+
+fn local_branches(git: &Git) -> Result<BTreeSet<String>> {
+    let out = git.text(["for-each-ref", "--format=%(refname:short)", "refs/heads/"])?;
+    Ok(out.lines().map(String::from).collect())
+}
+
+pub fn read_status(path: &Path) -> Result<Status> {
+    let raw = Git::new(path)
+        .read_only()
+        .run(["status", "--porcelain=v2", "-z"])
+        .with_context(|| format!("reading status of {}", path.display()))?;
+    Ok(Status {
+        dirty: count_status_entries(&raw),
+        fingerprint: plan::fingerprint(&raw),
+    })
+}
+
+fn merged_for(
+    git: &Git,
+    wt: &Worktree,
+    main_branch: Option<&str>,
+    repo: &Repo,
+    depth: Depth,
+) -> Result<Option<Merged>> {
+    let remote = &repo.settings().branch.remote;
+    let b = match (&wt.branch, wt.detached, &wt.head) {
+        (Some(b), false, _) => b.clone(),
+        (_, _, Some(head)) => head.clone(),
+        _ => return Ok(None),
+    };
+    let Some(base) = merged::resolve_base(git, wt.branch.as_deref(), main_branch, remote)? else {
+        return Ok(None);
+    };
+    if wt.branch.as_deref() == Some(base.name.as_str()) {
+        return Ok(None);
+    }
+    let into = merged::candidates(git, &base, remote)?;
+    merged::check(git, &b, &into, depth)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discover::Selection;
+    use crate::testutil::TempRepo;
+
+    #[test]
+    fn parses_porcelain_records() {
+        let raw = b"worktree C:/r/r\0HEAD 5d61ed0c5d61ed0c5d61ed0c5d61ed0c5d61ed0c\0branch refs/heads/main\0\0\
+worktree C:/r/worktrees/moved2\0HEAD 5d61ed0c5d61ed0c5d61ed0c5d61ed0c5d61ed0c\0branch refs/heads/x2\0locked grove pid 1234\0\0\
+worktree C:/r/worktrees/x\0HEAD 5d61ed0c5d61ed0c5d61ed0c5d61ed0c5d61ed0c\0branch refs/heads/x1\0prunable gitdir file points to non-existent location\0\0\
+worktree C:/r/worktrees/det\0HEAD 5d61ed0c5d61ed0c5d61ed0c5d61ed0c5d61ed0c\0detached\0locked\0future-label x\0\0\
+worktree C:/r/worktrees/fresh\0HEAD 0000000000000000000000000000000000000000\0branch refs/heads/fresh\0\0";
+        let wts = parse_porcelain(raw);
+        assert_eq!(wts.len(), 5);
+        assert_eq!(wts[0].branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(wts[1].locked.as_deref(), Some("grove pid 1234"));
+        assert!(wts[2].prunable.is_some());
+        assert!(wts[3].detached);
+        assert_eq!(wts[3].locked.as_deref(), Some(""));
+        assert_eq!(wts[4].head, None);
+        assert_eq!(
+            wts[1].path,
+            paths::normalize(Path::new("C:/r/worktrees/moved2"))
+        );
+    }
+
+    #[test]
+    fn counts_status_entries() {
+        let raw = b"1 .M N... 100644 100644 100644 a a x.txt\x002 R. N... 100644 100644 100644 a a R100 new.txt\x00old.txt\x00? u.txt\x00";
+        assert_eq!(count_status_entries(raw), 3);
+        assert_eq!(count_status_entries(b""), 0);
+    }
+
+    fn load(t: &TempRepo, opts: &LoadOptions) -> RepoState {
+        let repo = Repo::load(&t.repo_dir(), None, Selection::Cwd).unwrap();
+        RepoState::load(&repo, opts).unwrap()
+    }
+
+    #[test]
+    fn loads_real_worktrees() {
+        let t = TempRepo::new();
+        let feat = t.add_worktree("feat", "feat");
+        let dirty = t.add_worktree("dirty", "dirty");
+        std::fs::write(dirty.join("new.txt"), "x").unwrap();
+        std::fs::write(dirty.join("README.md"), "changed").unwrap();
+        t.commit(&feat, "f.txt", "f\n", "feature");
+        let foreign = t.dir().join("elsewhere");
+        t.git(
+            &t.main(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                foreign.to_str().unwrap(),
+            ],
+        );
+        t.git(
+            &t.main(),
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "manual",
+                dirty.to_str().unwrap(),
+            ],
+        );
+        t.git(&t.main(), &["branch", "wip/feat"]);
+
+        let state = load(
+            &t,
+            &LoadOptions {
+                status: true,
+                merged: Some(Depth::Cheap),
+                stale_pids: vec![],
+            },
+        );
+        assert_eq!(state.worktrees.len(), 4);
+        let main = state.main();
+        assert!(main.is_main);
+        assert_eq!(main.slot, Some(0));
+        assert_eq!(main.name, "alpha");
+        assert_eq!(main.flags(), vec!["main"]);
+
+        let feat = state.find("FEAT").unwrap();
+        assert!(!feat.foreign);
+        assert_eq!(feat.merged, None);
+        assert_eq!(feat.wip_branch.as_deref(), Some("wip/feat"));
+        assert!(feat.created_at.is_some());
+        assert_eq!(feat.flags(), vec!["wip-branch"]);
+
+        let dirty = state.find("dirty").unwrap();
+        assert_eq!(dirty.status.as_ref().unwrap().dirty, 2);
+        assert_eq!(
+            dirty.lock.as_ref().unwrap().kind,
+            crate::lock::LockKind::NoPid
+        );
+        assert_eq!(dirty.flags(), vec!["dirty:2", "merged(ancestor)", "locked"]);
+
+        let foreign = state.find("elsewhere").unwrap();
+        assert!(foreign.foreign && foreign.detached);
+        assert!(foreign.id.is_some());
+
+        let inside = t.repo_dir().join("worktrees").join("dirty").join("sub");
+        assert_eq!(state.containing(&inside).unwrap().name, "dirty");
+        assert!(state.containing(&t.main().join("x")).unwrap().is_main);
+        assert!(state.containing(&t.dir().join("nowhere")).is_none());
+    }
+
+    #[test]
+    fn in_progress_and_prunable() {
+        let t = TempRepo::new();
+        let wt = t.add_worktree("rb", "rb");
+        t.commit(&wt, "a.txt", "1\n", "one");
+        t.commit(&wt, "a.txt", "2\n", "two");
+        let gone = t.add_worktree("gone", "gone");
+        std::fs::remove_dir_all(&gone).unwrap();
+        // Stop a rebase with `break` so the worktree is mid-rebase with a clean tree.
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(&wt).args(["rebase", "-i", "HEAD~1"]);
+        crate::testutil::isolate_git(&mut cmd);
+        // git appends the todo file path; prepend `break` without GNU-only `sed -i`.
+        cmd.env(
+            "GIT_SEQUENCE_EDITOR",
+            r#"f() { printf 'break\n' | cat - "$1" > "$1.tmp" && mv "$1.tmp" "$1"; }; f"#,
+        );
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let state = load(&t, &LoadOptions::default());
+        let rb = state.find("rb").unwrap();
+        assert_eq!(rb.in_progress, Some(Operation::Rebase));
+        assert!(rb.detached);
+        assert_eq!(rb.branch.as_deref(), Some("rb"));
+        let gone = state.find("gone").unwrap();
+        assert!(gone.prunable.is_some());
+        assert!(!gone.exists());
+        assert!(gone.git_dir.is_some());
+    }
+}

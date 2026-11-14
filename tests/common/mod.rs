@@ -80,6 +80,9 @@ impl TestEnv {
             ("GIT_AUTHOR_EMAIL", "grove@test.invalid".into()),
             ("GIT_COMMITTER_NAME", "Grove Test".into()),
             ("GIT_COMMITTER_EMAIL", "grove@test.invalid".into()),
+            // Fixed dates make oids deterministic, so snapshots can show short oids.
+            ("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z".into()),
+            ("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z".into()),
             ("GIT_TERMINAL_PROMPT", "0".into()),
             ("GIT_CEILING_DIRECTORIES", ceiling),
             ("NO_COLOR", "1".into()),

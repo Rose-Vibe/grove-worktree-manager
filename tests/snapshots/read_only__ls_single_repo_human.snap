@@ -1,0 +1,8 @@
+---
+source: tests/read_only.rs
+expression: "redact(&env, &out)"
+---
+0  alpha  main                main
+-  dirty  dirty               dirty:1 merged(ancestor) locked(stale)
+-  feat   feat                wip-branch
+-  x      (detached 58b150a)  foreign merged(ancestor)

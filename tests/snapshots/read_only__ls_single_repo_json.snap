@@ -1,0 +1,117 @@
+---
+source: tests/read_only.rs
+expression: "scrub_json(&env, &out)"
+---
+{
+  "repos": [
+    {
+      "dir": "[TMP]/alpha",
+      "error": null,
+      "main": "[TMP]/alpha/alpha",
+      "name": "alpha",
+      "warnings": [],
+      "worktrees": [
+        {
+          "branch": "main",
+          "created_at": null,
+          "detached": false,
+          "foreign": false,
+          "git_dir": "[TMP]/alpha/alpha/.git",
+          "head": "[OID]",
+          "id": null,
+          "in_progress": null,
+          "is_main": true,
+          "lock": null,
+          "merged": null,
+          "name": "alpha",
+          "path": "[TMP]/alpha/alpha",
+          "prunable": null,
+          "slot": 0,
+          "status": {
+            "dirty": 0,
+            "fingerprint": "cbf29ce484222325"
+          },
+          "wip_branch": null
+        },
+        {
+          "branch": "dirty",
+          "created_at": "[TS]",
+          "detached": false,
+          "foreign": false,
+          "git_dir": "[TMP]/alpha/alpha/.git/worktrees/dirty",
+          "head": "[OID]",
+          "id": "dirty",
+          "in_progress": null,
+          "is_main": false,
+          "lock": {
+            "kind": "stale",
+            "lock_file": "[TMP]/alpha/alpha/.git/worktrees/dirty/locked",
+            "pid": 0,
+            "reason": "grove pid 0: removing"
+          },
+          "merged": {
+            "into": "main",
+            "rule": "ancestor"
+          },
+          "name": "dirty",
+          "path": "[TMP]/alpha/worktrees/dirty",
+          "prunable": null,
+          "slot": null,
+          "status": {
+            "dirty": 1,
+            "fingerprint": "46fe8dddfce9b506"
+          },
+          "wip_branch": null
+        },
+        {
+          "branch": "feat",
+          "created_at": "[TS]",
+          "detached": false,
+          "foreign": false,
+          "git_dir": "[TMP]/alpha/alpha/.git/worktrees/feat",
+          "head": "[OID]",
+          "id": "feat",
+          "in_progress": null,
+          "is_main": false,
+          "lock": null,
+          "merged": null,
+          "name": "feat",
+          "path": "[TMP]/alpha/worktrees/feat",
+          "prunable": null,
+          "slot": null,
+          "status": {
+            "dirty": 0,
+            "fingerprint": "cbf29ce484222325"
+          },
+          "wip_branch": "wip/feat"
+        },
+        {
+          "branch": null,
+          "created_at": "[TS]",
+          "detached": true,
+          "foreign": true,
+          "git_dir": "[TMP]/alpha/alpha/.git/worktrees/x",
+          "head": "[OID]",
+          "id": "x",
+          "in_progress": null,
+          "is_main": false,
+          "lock": null,
+          "merged": {
+            "into": "main",
+            "rule": "ancestor"
+          },
+          "name": "x",
+          "path": "[TMP]/elsewhere/x",
+          "prunable": null,
+          "slot": null,
+          "status": {
+            "dirty": 0,
+            "fingerprint": "cbf29ce484222325"
+          },
+          "wip_branch": null
+        }
+      ]
+    }
+  ],
+  "root": null
+}

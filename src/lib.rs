@@ -8,10 +8,13 @@ pub mod error;
 pub mod git;
 pub mod hooks;
 pub mod lock;
+pub mod merged;
 pub mod paths;
 pub mod pid;
 pub mod plan;
+pub mod slot;
 pub mod ui;
+pub mod worktree;
 
 #[cfg(test)]
 mod testutil;
