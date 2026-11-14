@@ -131,7 +131,12 @@ impl TestEnv {
     }
 
     pub fn grove(&self, cwd: &Path) -> assert_cmd::Command {
-        let mut std_cmd = Command::new(env!("CARGO_BIN_EXE_grove"));
+        self.command(env!("CARGO_BIN_EXE_grove"), cwd)
+    }
+
+    /// Any program, with the same isolated environment as [`TestEnv::grove`].
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>, cwd: &Path) -> assert_cmd::Command {
+        let mut std_cmd = Command::new(program);
         std_cmd.current_dir(cwd);
         self.isolate(&mut std_cmd);
         assert_cmd::Command::from_std(std_cmd)

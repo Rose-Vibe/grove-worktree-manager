@@ -77,15 +77,10 @@ fn config_errors() {
 }
 
 #[test]
-fn usage_errors_exit_2_and_stubs_exit_1() {
+fn usage_errors_exit_2() {
     let env = TestEnv::new();
     env.grove(&env.outside())
         .args(["wt", "rm", "x", "--wip", "--force"])
         .assert()
         .code(2);
-    env.grove(&env.outside())
-        .args(["hook", "worktree-create"])
-        .assert()
-        .code(1)
-        .stderr(contains("not implemented"));
 }

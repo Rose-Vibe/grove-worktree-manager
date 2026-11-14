@@ -79,6 +79,13 @@ pub fn check_available(
     if let Ok(entries) = std::fs::read_dir(&repo.worktrees_dir) {
         for entry in entries.flatten() {
             let existing = entry.file_name().to_string_lossy().into_owned();
+            // Left behind by a removal that couldn't delete the dir while it was in use.
+            if paths::name_eq(&existing, name)
+                && paths::is_empty_dir(&entry.path())
+                && std::fs::remove_dir(entry.path()).is_ok()
+            {
+                continue;
+            }
             if paths::name_eq(&existing, name) {
                 bail!(
                     "{} already exists (not a registered worktree); remove or rename it first",

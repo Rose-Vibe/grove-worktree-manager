@@ -279,6 +279,9 @@ pub enum HookCommand {
     WorktreeCreate,
     /// Claude Code WorktreeRemove hook
     WorktreeRemove,
+    /// Deletes an empty dir once no process holds it (spawned by worktree-remove)
+    #[command(hide = true)]
+    CleanupDir { path: PathBuf },
 }
 
 #[cfg(test)]

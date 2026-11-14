@@ -1,4 +1,5 @@
 mod config;
+mod hook;
 mod ls;
 mod path;
 mod prune;
@@ -6,10 +7,10 @@ mod repo;
 mod slot;
 mod wt;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::CommandFactory;
 
-use crate::cli::{Cli, Command, HookCommand, RepoCommand, WorktreeCommand};
+use crate::cli::{Cli, Command, RepoCommand, WorktreeCommand};
 use crate::config::MergeMode;
 use crate::discover::Context;
 
@@ -151,13 +152,6 @@ pub fn run(cli: &Cli) -> Result<()> {
                 RepoCommand::Prune { .. } => unreachable!("handled above"),
             }
         }
-        Command::Hook(cmd) => not_yet(match cmd {
-            HookCommand::WorktreeCreate => "hook worktree-create",
-            HookCommand::WorktreeRemove => "hook worktree-remove",
-        }),
+        Command::Hook(cmd) => hook::run(cmd),
     }
-}
-
-fn not_yet(what: &str) -> Result<()> {
-    bail!("`grove {what}` is not implemented yet")
 }

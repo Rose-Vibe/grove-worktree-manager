@@ -236,7 +236,7 @@ fn print_assessment(name: &str, a: &Assessment) {
     }
 }
 
-fn blocked(a: &Assessment) -> anyhow::Error {
+pub(super) fn blocked(a: &Assessment) -> anyhow::Error {
     GroveError::Blocked {
         reasons: a
             .reasons

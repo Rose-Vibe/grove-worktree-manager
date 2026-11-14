@@ -392,6 +392,8 @@ pub struct Removed {
     pub wip: Option<WipResult>,
     pub branch_deleted: Option<String>,
     pub unlinked: Vec<Link>,
+    /// The worktree's dir, emptied but not deletable because it was in use.
+    pub leftover_dir: Option<PathBuf>,
     pub reasons: Vec<String>,
     #[serde(skip)]
     pub hook_failures: Vec<HookFailure>,
@@ -554,19 +556,21 @@ pub fn remove(
     match execute(repo, &state, &wt, &a, opts) {
         Ok(r) => Ok(Outcome::Removed(Box::new(r))),
         Err(e) => {
-            if git
-                .output(["worktree", "list", "--porcelain", "-z"])
-                .is_ok_and(|o| {
-                    worktree::parse_porcelain(&o.stdout)
-                        .iter()
-                        .any(|w| paths::eq(&w.path, path))
-                })
-            {
+            if is_registered(&git, path) {
                 release();
             }
             Err(e)
         }
     }
+}
+
+fn is_registered(git: &Git, path: &Path) -> bool {
+    git.output(["worktree", "list", "--porcelain", "-z"])
+        .is_ok_and(|o| {
+            worktree::parse_porcelain(&o.stdout)
+                .iter()
+                .any(|w| paths::eq(&w.path, path))
+        })
 }
 
 fn describe_change(planned: &PlanAction, now: &PlanAction) -> String {
@@ -675,19 +679,39 @@ fn execute(
                 "git worktree remove failed ({stderr}); deleting it directly"
             ));
             delete_broken(state, wt).with_context(relink_hint)?;
-        } else {
+        } else if is_registered(&git, &wt.path) {
             bail!(
                 "`git worktree remove` failed for {}: {stderr}{}",
                 wt.path.display(),
                 relink_hint()
             );
+        } else {
+            // git unregisters the worktree even when it can't delete the whole dir.
+            ui::debug(format!("git worktree remove: {stderr}"));
         }
     }
+    let mut leftover_dir = None;
     if wt.path.exists() {
         // git can exit 0 and leave the dir behind (e.g. with links it didn't remove).
         // remove_dir_all doesn't follow links.
-        std::fs::remove_dir_all(&wt.path)
-            .with_context(|| format!("deleting {}{}", wt.path.display(), relink_hint()))?;
+        match paths::remove_dir_all_retry(&wt.path) {
+            Ok(()) => {}
+            // Windows can't delete a process's cwd, e.g. the shell Claude Code runs a hook in.
+            Err(e) if paths::is_in_use(&e) && paths::is_empty_dir(&wt.path) => {
+                ui::warn(format!(
+                    "{} is empty but still in use (probably a process's current directory); delete it once that process exits",
+                    wt.path.display()
+                ));
+                leftover_dir = Some(wt.path.clone());
+            }
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!(
+                    "deleting {}{}",
+                    wt.path.display(),
+                    relink_hint()
+                )));
+            }
+        }
     }
 
     let branch_deleted = match delete_branch(repo, state, wt, opts.merged_into.as_deref()) {
@@ -706,6 +730,7 @@ fn execute(
         wip,
         branch_deleted,
         unlinked,
+        leftover_dir,
         reasons: a.reasons.clone(),
         hook_failures,
     })

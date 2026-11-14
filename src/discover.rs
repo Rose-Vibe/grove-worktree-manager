@@ -157,6 +157,30 @@ impl Repo {
         })
     }
 
+    /// A plain git repo with no grove config, for hook mode: the main checkout doubles as the
+    /// repo dir, built-in defaults apply, and worktrees live in `.claude/worktrees` like Claude
+    /// Code's own.
+    pub fn unconfigured(main: &Path) -> Result<Repo> {
+        let main = paths::normalize(main);
+        let name = main
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .with_context(|| format!("{} has no dir name", main.display()))?;
+        Ok(Repo {
+            name,
+            dir: main.clone(),
+            config_path: main.join(REPO_FILE),
+            file: RepoFile::default(),
+            root: None,
+            resolved: config::resolve(None, None)?,
+            worktrees_dir: main.join(".claude").join("worktrees"),
+            main,
+            warnings: Vec::new(),
+            selection: Selection::Path,
+            cwd_repo: None,
+        })
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.resolved.settings
     }

@@ -110,6 +110,24 @@ pub fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// `fs::remove_dir_all` with the same in-use retry as [`rename_retry`]. Doesn't follow links.
+pub fn remove_dir_all_retry(dir: &Path) -> io::Result<()> {
+    let mut retries = 0;
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if is_in_use(&e) && retries < 5 => {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
+pub fn is_empty_dir(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none())
+}
+
 /// A junction or symlink found inside a tree.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Link {

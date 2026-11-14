@@ -138,7 +138,9 @@ fn new_rejects_bad_names_and_collisions() {
         .code(1)
         .stderr(contains("grove wt checkout taken"));
 
+    // An empty leftover dir is reused; one with content is refused.
     fs::create_dir_all(repo.join("worktrees").join("Stray")).unwrap();
+    fs::write(repo.join("worktrees").join("Stray").join("x"), "x").unwrap();
     env.grove(&repo)
         .args(["wt", "new", "stray"])
         .assert()
