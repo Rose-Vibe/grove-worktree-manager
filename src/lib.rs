@@ -1,14 +1,17 @@
 //! grove: manage repos laid out as a repo dir holding a main checkout plus git worktrees.
 
+pub mod base;
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod create;
 pub mod discover;
 pub mod error;
 pub mod git;
 pub mod hooks;
 pub mod lock;
 pub mod merged;
+pub mod naming;
 pub mod paths;
 pub mod pid;
 pub mod plan;

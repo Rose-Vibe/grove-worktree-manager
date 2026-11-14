@@ -2,6 +2,7 @@ mod config;
 mod ls;
 mod path;
 mod slot;
+mod wt;
 
 use anyhow::{Result, bail};
 use clap::CommandFactory;
@@ -20,15 +21,39 @@ pub fn run(cli: &Cli) -> Result<()> {
             clap_complete::generate(*shell, &mut Cli::command(), "grove", &mut std::io::stdout());
             Ok(())
         }
-        Command::Worktree(cmd) => not_yet(match cmd {
-            WorktreeCommand::New { .. } => "wt new",
-            WorktreeCommand::Checkout { .. } => "wt checkout",
-            WorktreeCommand::Rm { .. } => "wt rm",
-            WorktreeCommand::Merge { .. } => "wt merge",
-            WorktreeCommand::Prune { .. } => "wt prune",
-            WorktreeCommand::Lock { .. } => "wt lock",
-            WorktreeCommand::Unlock { .. } => "wt unlock",
-        }),
+        Command::Worktree(cmd) => {
+            let ctx = Context::discover(g)?;
+            match cmd {
+                WorktreeCommand::New {
+                    name,
+                    branch,
+                    base,
+                    no_fetch,
+                    no_hooks,
+                } => wt::new(
+                    &ctx,
+                    g,
+                    name,
+                    branch.as_deref(),
+                    base.as_deref(),
+                    *no_fetch,
+                    *no_hooks,
+                ),
+                WorktreeCommand::Checkout {
+                    branch,
+                    name,
+                    no_fetch,
+                    no_hooks,
+                } => wt::checkout(&ctx, g, branch, name.as_deref(), *no_fetch, *no_hooks),
+                WorktreeCommand::Rm { .. } => not_yet("wt rm"),
+                WorktreeCommand::Merge { .. } => not_yet("wt merge"),
+                WorktreeCommand::Prune { .. } => not_yet("wt prune"),
+                WorktreeCommand::Lock { name, reason, pid } => {
+                    wt::lock(&ctx, name.as_deref(), reason.as_deref(), *pid)
+                }
+                WorktreeCommand::Unlock { name } => wt::unlock(&ctx, name.as_deref()),
+            }
+        }
         Command::Repo(cmd) => not_yet(match cmd {
             RepoCommand::Init { .. } => "repo init",
             RepoCommand::InitRoot { .. } => "repo init-root",

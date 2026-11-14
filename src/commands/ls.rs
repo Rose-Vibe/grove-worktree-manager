@@ -35,7 +35,7 @@ pub fn run(ctx: &Context, global: &GlobalArgs, args: &LsArgs) -> Result<()> {
         } else {
             Depth::Cheap
         }),
-        stale_pids: Vec::new(),
+        ..Default::default()
     };
 
     let single = global.repo.is_some() || (ctx.repo.is_some() && !ctx.explicit_root);

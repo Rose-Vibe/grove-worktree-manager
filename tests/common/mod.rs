@@ -206,6 +206,61 @@ impl TestEnv {
     pub fn main_of(&self, repo_dir: &Path) -> PathBuf {
         repo_dir.join(repo_dir.file_name().unwrap())
     }
+
+    /// Clones `remote` into `<parent>/<name>/<name>` and writes `grove.repo.toml`.
+    pub fn clone_repo(&self, parent: &Path, name: &str, remote: &Path, config: &str) -> PathBuf {
+        let repo_dir = parent.join(name);
+        fs::create_dir_all(&repo_dir).unwrap();
+        self.git(&repo_dir, &["clone", "-q", remote.to_str().unwrap(), name]);
+        self.write(&repo_dir.join("grove.repo.toml"), config);
+        repo_dir
+    }
+
+    /// Commits in the seed checkout of `bare_remote(name)` and pushes `branch` there.
+    pub fn remote_commit(&self, name: &str, branch: &str, file: &str, msg: &str) -> String {
+        let seed = self.dir.join("seed").join(name);
+        let bare = self.dir.join("remotes").join(format!("{name}.git"));
+        let current = self.git(&seed, &["branch", "--show-current"]);
+        if current != branch {
+            let exists = !self.git(&seed, &["branch", "--list", branch]).is_empty();
+            let flag = if exists { "" } else { "-b" };
+            let mut args = vec!["checkout", "-q"];
+            if !flag.is_empty() {
+                args.push(flag);
+            }
+            args.push(branch);
+            self.git(&seed, &args);
+        }
+        let oid = self.commit_file(&seed, file, msg, msg);
+        self.git(&seed, &["push", "-q", bare.to_str().unwrap(), branch]);
+        oid
+    }
+
+    /// `git worktree list --porcelain` of the repo, for asserting locks.
+    pub fn worktree_list(&self, repo_dir: &Path) -> String {
+        self.git(
+            &self.main_of(repo_dir),
+            &["worktree", "list", "--porcelain"],
+        )
+    }
+
+    /// The admin dir of a linked worktree.
+    pub fn admin_dir(&self, wt: &Path) -> PathBuf {
+        PathBuf::from(self.git(wt, &["rev-parse", "--path-format=absolute", "--git-dir"]))
+    }
+}
+
+pub fn stdout_of(cmd: &mut assert_cmd::Command) -> String {
+    let out = cmd.assert().success().get_output().stdout.clone();
+    String::from_utf8(out).unwrap()
+}
+
+pub fn stderr_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    dunce::canonicalize(a).unwrap() == dunce::canonicalize(b).unwrap()
 }
 
 /// Replaces the temp root (in both slash styles) and 40-hex oids so output can be snapshotted.

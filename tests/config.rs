@@ -84,7 +84,7 @@ fn usage_errors_exit_2_and_stubs_exit_1() {
         .assert()
         .code(2);
     env.grove(&env.outside())
-        .args(["wt", "new", "x"])
+        .args(["wt", "merge", "x"])
         .assert()
         .code(1)
         .stderr(contains("not implemented"));

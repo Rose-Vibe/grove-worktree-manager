@@ -224,6 +224,9 @@ pub struct Worktree {
     pub in_progress: Option<Operation>,
     /// Only filled when status was requested and the dir exists.
     pub status: Option<Status>,
+    /// Set instead of `status` when `git status` failed (e.g. a broken `.git` file).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_error: Option<String>,
     pub merged: Option<Merged>,
     /// The worktree's `wip/` branch, if it exists.
     pub wip_branch: Option<String>,
@@ -282,6 +285,9 @@ impl Worktree {
         if self.prunable.is_some() {
             f.push("prunable".into());
         }
+        if self.status_error.is_some() {
+            f.push("broken".into());
+        }
         if self.wip_branch.is_some() {
             f.push("wip-branch".into());
         }
@@ -301,6 +307,8 @@ pub struct LoadOptions {
     pub merged: Option<Depth>,
     /// Pids whose locks count as stale (hook mode).
     pub stale_pids: Vec<u32>,
+    /// Limits status and merged detection to the checkout at this path.
+    pub only: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -407,6 +415,7 @@ impl RepoState {
                 created_at,
                 in_progress,
                 status: None,
+                status_error: None,
                 merged: None,
                 wip_branch: None,
             };
@@ -414,11 +423,18 @@ impl RepoState {
             if branches.contains(&wip) {
                 wt.wip_branch = Some(wip);
             }
-            if opts.status && wt.exists() {
-                wt.status = Some(read_status(&wt.path)?);
+            let selected = opts.only.as_deref().is_none_or(|p| paths::eq(p, &wt.path));
+            // A prunable worktree's `.git` link is broken, so git would walk up into any
+            // enclosing repo and report its status instead.
+            if opts.status && selected && wt.exists() && wt.prunable.is_none() {
+                match read_status(&wt.path) {
+                    Ok(s) => wt.status = Some(s),
+                    Err(e) => wt.status_error = Some(format!("{e:#}")),
+                }
             }
             if let Some(depth) = opts.merged
                 && !is_main
+                && selected
             {
                 wt.merged = merged_for(&git, &wt, main_branch.as_deref(), repo, depth)?;
             }
@@ -453,6 +469,10 @@ impl RepoState {
             .max_by_key(|w| w.path.components().count())
     }
 
+    pub fn by_path(&self, path: &Path) -> Option<&Worktree> {
+        self.worktrees.iter().find(|w| paths::eq(&w.path, path))
+    }
+
     /// A worktree by dir name (case-insensitive), then by slot number.
     pub fn find(&self, name: &str) -> Option<&Worktree> {
         self.worktrees
@@ -481,7 +501,8 @@ pub fn read_status(path: &Path) -> Result<Status> {
     })
 }
 
-fn merged_for(
+/// Whether `wt`'s branch (or detached HEAD) is merged into its base.
+pub fn merged_for(
     git: &Git,
     wt: &Worktree,
     main_branch: Option<&str>,
@@ -579,7 +600,7 @@ worktree C:/r/worktrees/fresh\0HEAD 0000000000000000000000000000000000000000\0br
             &LoadOptions {
                 status: true,
                 merged: Some(Depth::Cheap),
-                stale_pids: vec![],
+                ..Default::default()
             },
         );
         assert_eq!(state.worktrees.len(), 4);
