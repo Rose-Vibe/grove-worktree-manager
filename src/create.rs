@@ -138,7 +138,7 @@ pub fn create(repo: &Repo, req: &CreateRequest) -> Result<Created> {
                 "-b".into(),
                 req.branch.clone(),
                 path_arg.clone(),
-                format!("{remote}/{}", req.branch),
+                format!("refs/remotes/{remote}/{}", req.branch),
             ]),
         }
         git.forward(&args)

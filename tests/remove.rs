@@ -849,6 +849,372 @@ before-worktree-remove = ['if [ "$GROVE_WORKTREE_NAME" = a ]; then echo x > ../b
 }
 
 #[test]
+fn status_config_cannot_hide_untracked_work() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    let feat = new_wt(&env, &repo, "feat");
+    env.git(&main, &["config", "status.showUntrackedFiles", "no"]);
+    env.git(&main, &["config", "diff.ignoreSubmodules", "all"]);
+    env.write(&feat.join("precious.txt"), "unsaved work");
+
+    env.grove(&repo)
+        .args(["wt", "rm", "feat"])
+        .assert()
+        .code(4)
+        .stderr(contains("uncommitted"));
+    assert!(feat.join("precious.txt").exists());
+    let out = prune(&env, &repo, &["--yes"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(feat.join("precious.txt").exists());
+    env.grove(&repo)
+        .args(["wt", "merge", "feat"])
+        .assert()
+        .code(4)
+        .stderr(contains("uncommitted"));
+    assert!(feat.join("precious.txt").exists());
+}
+
+#[test]
+fn nested_registered_worktree_blocks_every_disposition() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    env.commit_file(&main, ".gitignore", ".claude/\n", "ignore .claude");
+    let outer = new_wt(&env, &repo, "outer");
+    let inner = outer.join(".claude").join("worktrees").join("inner");
+    env.git(
+        &outer,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "inner",
+            inner.to_str().unwrap(),
+        ],
+    );
+    env.write(&inner.join("innerwork.txt"), "inner unsaved");
+
+    for args in [vec![], vec!["--wip"], vec!["--force"]] {
+        env.grove(&repo)
+            .args(["wt", "rm", "outer"])
+            .args(&args)
+            .assert()
+            .code(4)
+            .stderr(contains("registered worktree"));
+    }
+    let out = prune(&env, &repo, &["--force", "--yes"]);
+    assert!(
+        stderr_of(&out).contains("registered worktree"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(inner.join("innerwork.txt").exists());
+    assert!(registered(&env, &repo, &inner));
+
+    // Once the inner one is gone, the outer one goes normally.
+    env.grove(&repo)
+        .args(["wt", "rm", "--force", inner.to_str().unwrap()])
+        .assert()
+        .success();
+    env.grove(&repo)
+        .args(["wt", "rm", "outer"])
+        .assert()
+        .success();
+    assert_gone(&env, &repo, &outer);
+}
+
+#[test]
+fn nested_git_repos_block_until_forced() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+
+    // Untracked: status counts it, and --wip would save only a gitlink.
+    let w = new_wt(&env, &repo, "w");
+    let lib = w.join("vendor").join("lib");
+    fs::create_dir_all(&lib).unwrap();
+    env.git(&lib, &["init", "-q"]);
+    env.commit_file(&lib, "a.txt", "a\n", "local only commit");
+    env.write(&lib.join("b.txt"), "uncommitted in nested");
+    env.grove(&repo)
+        .args(["wt", "rm", "w"])
+        .assert()
+        .code(4)
+        .stderr(contains("uncommitted"))
+        .stderr(contains("nested git repo"));
+    env.grove(&repo)
+        .args(["wt", "rm", "w", "--wip"])
+        .assert()
+        .code(4)
+        .stderr(contains("nested git repo"));
+    assert!(lib.join("b.txt").exists());
+    assert!(!branch_exists(&env, &repo, "wip/w"));
+
+    // Ignored: status is clean, but the repo's history would still be lost.
+    let i = new_wt(&env, &repo, "i");
+    env.commit_file(&i, ".gitignore", "vendor/\n", "ignore vendor");
+    let ilib = i.join("vendor").join("lib");
+    fs::create_dir_all(&ilib).unwrap();
+    env.git(&ilib, &["init", "-q"]);
+    env.commit_file(&ilib, "a.txt", "a\n", "local only commit");
+    env.grove(&repo)
+        .args(["wt", "rm", "i"])
+        .assert()
+        .code(4)
+        .stderr(contains("nested git repo"));
+    let out = prune(&env, &repo, &["--wip", "--yes"]);
+    assert!(ilib.exists(), "{}", stderr_of(&out));
+
+    env.grove(&repo)
+        .args(["wt", "rm", "i", "--force"])
+        .assert()
+        .success();
+    assert_gone(&env, &repo, &i);
+    assert!(main.join(".git").exists());
+}
+
+#[test]
+fn wip_refuses_to_record_changed_gitlinks() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    let first = env.git(&main, &["rev-parse", "HEAD"]);
+    let second = env.commit_file(&main, "m.txt", "m\n", "second");
+    let w = new_wt(&env, &repo, "w");
+    // An uninitialized gitlink whose staged commit differs from HEAD's.
+    fs::create_dir_all(w.join("sub")).unwrap();
+    env.git(
+        &w,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{first},sub"),
+        ],
+    );
+    env.git(&w, &["commit", "-q", "-m", "gitlink"]);
+    env.git(
+        &w,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{second},sub"),
+        ],
+    );
+
+    env.grove(&repo)
+        .args(["wt", "rm", "w", "--wip"])
+        .assert()
+        .code(4)
+        .stderr(contains("gitlink"));
+    assert!(w.exists() && registered(&env, &repo, &w));
+    assert!(!branch_exists(&env, &repo, "wip/w"));
+    assert!(!env.admin_dir(&w).join("locked").exists());
+}
+
+#[test]
+#[ignore = "fixed in the next commit"]
+fn initialized_submodules_block_until_forced() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let src = env.main_of(&env.repo(&env.dir, "subsrc"));
+    let w = new_wt(&env, &repo, "w");
+    env.git(
+        &w,
+        &["submodule", "add", "-q", src.to_str().unwrap(), "sub"],
+    );
+    env.git(&w, &["commit", "-q", "-m", "add submodule"]);
+    env.commit_file(&w.join("sub"), "local.txt", "x\n", "unpushed in submodule");
+
+    for args in [vec![], vec!["--wip"]] {
+        env.grove(&repo)
+            .args(["wt", "rm", "w"])
+            .args(&args)
+            .assert()
+            .code(4)
+            .stderr(contains("submodule"));
+    }
+    assert!(w.join("sub").join("local.txt").exists());
+    env.grove(&repo)
+        .args(["wt", "rm", "w", "--force"])
+        .assert()
+        .success();
+    assert_gone(&env, &repo, &w);
+}
+
+#[test]
+fn tag_named_like_a_branch_does_not_make_it_merged() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+
+    // A tag named like B, pointing into M.
+    let feat = new_wt(&env, &repo, "feat");
+    let tip = env.commit_file(&feat, "work.txt", "unmerged\n", "unmerged work");
+    env.git(&main, &["tag", "feat", "main"]);
+    env.grove(&repo)
+        .args(["wt", "rm", "feat"])
+        .assert()
+        .success()
+        .stderr(contains("kept branch feat (not merged)"));
+    assert!(branch_exists(&env, &repo, "feat"));
+
+    // A tag named like M, pointing at B.
+    let u = new_wt(&env, &repo, "u");
+    let utip = env.commit_file(&u, "u.txt", "u\n", "unmerged");
+    env.git(&main, &["tag", "main", &utip]);
+    env.grove(&repo)
+        .args(["wt", "rm", "u"])
+        .assert()
+        .success()
+        .stderr(contains("kept branch u (not merged)"));
+    assert!(branch_exists(&env, &repo, "u"));
+    assert_eq!(env.git(&main, &["rev-parse", "refs/heads/feat"]), tip);
+}
+
+#[test]
+#[ignore = "fixed in the next commit"]
+fn dry_runs_and_plans_never_repair() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let x = new_wt(&env, &repo, "x");
+    fs::remove_dir_all(&x).unwrap();
+    env.write(&x.join("mine.txt"), "unrelated new stuff");
+
+    env.grove(&repo)
+        .args(["wt", "rm", "x", "--dry-run"])
+        .assert()
+        .code(4)
+        .stderr(contains("needs repair"));
+    assert!(!x.join(".git").exists());
+    let out = prune(&env, &repo, &["--dry-run"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("needs repair"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(!x.join(".git").exists());
+    let out = prune(&env, &repo, &["--force", "--yes"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(x.join("mine.txt").exists());
+    assert!(!x.join(".git").exists());
+    assert!(registered(&env, &repo, &x));
+}
+
+#[test]
+#[ignore = "fixed in the next commit"]
+fn removal_aborts_when_before_hooks_change_the_worktree() {
+    let env = TestEnv::new();
+    let repo = env.repo_with_config(
+        &env.dir,
+        "alpha",
+        "[hooks]\nbefore-worktree-remove = ['echo late > late.txt']\n",
+    );
+    let a = new_wt(&env, &repo, "a");
+    env.grove(&repo)
+        .args(["wt", "rm", "a"])
+        .assert()
+        .code(1)
+        .stderr(contains("changed"));
+    assert!(a.join("late.txt").exists());
+    assert!(registered(&env, &repo, &a));
+    assert!(!env.admin_dir(&a).join("locked").exists());
+
+    // --wip saves what the hook wrote; --force discards it.
+    fs::remove_file(a.join("late.txt")).unwrap();
+    env.grove(&repo)
+        .args(["wt", "rm", "a", "--wip"])
+        .assert()
+        .success();
+    assert_gone(&env, &repo, &a);
+    assert_eq!(
+        env.git(&env.main_of(&repo), &["show", "wip/a:late.txt"]),
+        "late"
+    );
+    let b = new_wt(&env, &repo, "b");
+    env.grove(&repo)
+        .args(["wt", "rm", "b", "--force"])
+        .assert()
+        .success();
+    assert_gone(&env, &repo, &b);
+}
+
+#[test]
+#[ignore = "fixed in the next commit"]
+fn concurrent_removals_of_a_stale_locked_worktree() {
+    for _ in 0..3 {
+        let env = TestEnv::new();
+        let repo = env.repo_with_config(
+            &env.dir,
+            "alpha",
+            "[hooks]\nbefore-worktree-remove = ['echo run >> \"$GROVE_REPO_DIR/runs.txt\"']\n",
+        );
+        let a = new_wt(&env, &repo, "a");
+        env.write(&a.join("work.txt"), "unsaved");
+        lock_with(
+            &env,
+            &repo,
+            &a,
+            &format!("grove pid {}: creating", dead_pid()),
+        );
+        let spawn = || {
+            env.grove_std(&repo)
+                .args(["wt", "rm", "a", "--wip"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let (p1, p2) = (spawn(), spawn());
+        let outs = [
+            p1.wait_with_output().unwrap(),
+            p2.wait_with_output().unwrap(),
+        ];
+        let report: Vec<String> = outs
+            .iter()
+            .map(|o| format!("{:?}: {}", o.status.code(), stderr_of(o)))
+            .collect();
+        let winners = outs.iter().filter(|o| o.status.success()).count();
+        assert_eq!(winners, 1, "{report:#?}");
+        for o in &outs {
+            assert!(matches!(o.status.code(), Some(0 | 1 | 4)), "{report:#?}");
+        }
+        let runs = fs::read_to_string(repo.join("runs.txt")).unwrap();
+        assert_eq!(runs.lines().count(), 1, "{report:#?}");
+        assert_gone(&env, &repo, &a);
+        let main = env.main_of(&repo);
+        assert_eq!(env.git(&main, &["show", "wip/a:work.txt"]), "unsaved");
+        let parents = env.git(&main, &["log", "-1", "--format=%P", "wip/a"]);
+        assert_eq!(parents.split_whitespace().count(), 1, "{report:#?}");
+    }
+}
+
+#[test]
+fn locks_naming_groves_parent_block_outside_hook_mode() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let a = new_wt(&env, &repo, "a");
+    // This test process is grove's parent.
+    lock_with(
+        &env,
+        &repo,
+        &a,
+        &format!("grove pid {}: agent", std::process::id()),
+    );
+    env.grove(&repo)
+        .args(["wt", "rm", "a", "--force"])
+        .assert()
+        .code(4)
+        .stderr(contains("locked by running pid"));
+    let out = prune(&env, &repo, &["--force", "--yes"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(a.exists() && registered(&env, &repo, &a));
+}
+
+#[test]
 fn repo_prune_across_root() {
     let env = TestEnv::new();
     let root = env.root("r", "repos = \"repos\"\n[prune]\nmin-age = \"0\"\n");

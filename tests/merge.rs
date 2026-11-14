@@ -45,6 +45,22 @@ fn ff_only_into_checked_out_main_then_removes() {
 }
 
 #[test]
+fn merges_the_branch_not_a_tag_with_the_same_name() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    let wt = new_wt(&env, &repo, "feat", &[]);
+    let tip = env.commit_file(&wt, "f.txt", "f\n", "feature");
+    env.git(&main, &["tag", "feat", "main"]);
+    env.grove(&repo)
+        .args(["wt", "merge", "feat"])
+        .assert()
+        .success();
+    assert_eq!(rev(&env, &repo, "refs/heads/main"), tip);
+    assert!(!wt.exists());
+}
+
+#[test]
 fn merge_mode_creates_a_merge_commit() {
     let env = TestEnv::new();
     let repo = env.repo(&env.dir, "alpha");

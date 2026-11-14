@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
+use crate::error::GroveError;
 use crate::git::Git;
 use crate::naming;
 
@@ -88,6 +89,16 @@ pub fn save(
         // The empty tree, hashed so sha256 repos work too.
         None => git.text(["hash-object", "-t", "tree", "--stdin"])?,
     };
+    let changed = changed_gitlinks(&git, &head_tree, &tree)?;
+    if !changed.is_empty() {
+        return Err(GroveError::Blocked {
+            reasons: vec![format!(
+                "the WIP commit would change gitlink(s) {}, which record only a commit id, not the submodule's work; commit and push inside the submodule, or pass --force to discard",
+                changed.join(", ")
+            )],
+        }
+        .into());
+    }
     if tree == head_tree {
         return match head.filter(|_| keep_head) {
             Some(h) => pin_with(&git, h, wip_branch, label).map(Some),
@@ -106,6 +117,25 @@ pub fn save(
         branch: wip_branch.to_string(),
         commit,
     }))
+}
+
+/// Paths whose gitlink (mode 160000) entry differs between two trees.
+fn changed_gitlinks(git: &Git, from: &str, to: &str) -> Result<Vec<String>> {
+    let raw = git.run(["diff-tree", "-r", "-z", "--no-renames", from, to])?;
+    let mut out = Vec::new();
+    let mut fields = raw.split(|b| *b == 0);
+    while let Some(meta) = fields.next() {
+        if meta.is_empty() {
+            continue;
+        }
+        let Some(path) = fields.next() else { break };
+        let meta = String::from_utf8_lossy(meta);
+        let mut modes = meta.trim_start_matches(':').split(' ').take(2);
+        if modes.any(|m| m == "160000") {
+            out.push(String::from_utf8_lossy(path).into_owned());
+        }
+    }
+    Ok(out)
 }
 
 /// Makes `refs/heads/<wip_branch>` contain `head` without looking at any worktree: creates the

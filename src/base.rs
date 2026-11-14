@@ -187,7 +187,19 @@ impl Resolver<'_> {
     /// A branch name: `<remote>/<name>` when it exists (freshest after a fetch), else local.
     fn branch(&self, name: &str, step: BaseStep) -> Result<Option<ResolvedBase>> {
         let remote_ref = format!("refs/remotes/{}/{name}", self.remote);
+        let local_ref = format!("refs/heads/{name}");
         if let Some(oid) = self.commit(&remote_ref)? {
+            if let Some(local) = self.commit(&local_ref)? {
+                let ahead = self
+                    .git
+                    .text(["rev-list", "--count", &format!("{oid}..{local}")])?;
+                if ahead != "0" {
+                    ui::warn(format!(
+                        "local {name} has {ahead} commit(s) not on {}/{name}; starting from {}/{name}",
+                        self.remote, self.remote
+                    ));
+                }
+            }
             return Ok(Some(ResolvedBase {
                 oid,
                 label: format!("{}/{name}", self.remote),
@@ -195,7 +207,7 @@ impl Resolver<'_> {
                 step,
             }));
         }
-        if let Some(oid) = self.commit(&format!("refs/heads/{name}"))? {
+        if let Some(oid) = self.commit(&local_ref)? {
             return Ok(Some(ResolvedBase {
                 oid,
                 label: name.to_string(),

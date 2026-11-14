@@ -75,8 +75,14 @@ fn outer_dir(repo: &Repo) -> PathBuf {
 
 fn in_use_error(e: io::Error, from: &Path, to: &Path) -> anyhow::Error {
     if paths::is_in_use(&e) {
+        // Windows reports both a held dir and a permissions problem as error 5.
+        let what = if e.raw_os_error() == Some(5) {
+            "is in use or access is denied"
+        } else {
+            "is in use"
+        };
         anyhow!(
-            "{} is in use (a terminal, editor or process has it or a file inside it open, or as its cwd); close it and retry ({e})",
+            "{} {what} (a terminal, editor or process may have it or a file inside it open, or as its cwd); close it and retry ({e})",
             from.display()
         )
     } else {
@@ -339,8 +345,17 @@ fn check_rename(repo: &Repo, new: &str) -> Result<PathBuf> {
     // A case-only rename targets the same dir on case-insensitive file systems.
     if !paths::name_eq(&repo.name, new) {
         ensure_free(parent, new)?;
+        if renames_main(repo)? {
+            ensure_free(&repo.dir, new)?;
+        }
     }
     Ok(parent.join(new))
+}
+
+/// Whether a rename also renames the main checkout dir (it carries the repo's name and isn't
+/// set in config).
+fn renames_main(repo: &Repo) -> Result<bool> {
+    Ok(repo.settings().repo.main.is_none() && paths::name_eq(&dir_name(&repo.main)?, &repo.name))
 }
 
 fn relative_mode(git: &Git) -> Result<bool> {
@@ -395,7 +410,7 @@ fn do_rename(repo: &Repo, new: &str, no_hooks: bool) -> Result<Renamed> {
         .map(|w| w.path)
         .collect();
     let main_name = dir_name(&repo.main)?;
-    let rename_main = repo.settings().repo.main.is_none() && paths::name_eq(&main_name, &repo.name);
+    let rename_main = renames_main(repo)?;
     let main_from = old_dir.join(&main_name);
     let main_mid = old_dir.join(new);
     let new_main = if rename_main {

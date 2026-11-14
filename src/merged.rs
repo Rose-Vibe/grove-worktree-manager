@@ -117,30 +117,52 @@ pub fn resolve_base(
     Ok(None)
 }
 
-/// The refs to test B against: M itself, plus `<remote>/<M>` when M is local and that exists
-/// (the main checkout may be behind).
+impl Base {
+    /// `refs/heads/<name>` or `refs/remotes/<name>`.
+    pub fn full_ref(&self) -> String {
+        if self.remote_tracking {
+            format!("refs/remotes/{}", self.name)
+        } else {
+            format!("refs/heads/{}", self.name)
+        }
+    }
+}
+
+/// The full refnames to test B against: M itself, plus `refs/remotes/<remote>/<M>` when M is
+/// local and that exists (the main checkout may be behind).
 pub fn candidates(git: &Git, base: &Base, remote: &str) -> Result<Vec<String>> {
-    let mut out = vec![base.name.clone()];
+    let mut out = vec![base.full_ref()];
     if !base.remote_tracking {
-        let remote_ref = format!("{remote}/{}", base.name);
-        if git.ref_exists(&format!("refs/remotes/{remote_ref}"))? {
+        let remote_ref = format!("refs/remotes/{remote}/{}", base.name);
+        if git.ref_exists(&remote_ref)? {
             out.push(remote_ref);
         }
     }
     Ok(out)
 }
 
+/// `main` for `refs/heads/main`, `origin/main` for `refs/remotes/origin/main`.
+fn short_ref(full: &str) -> &str {
+    full.strip_prefix("refs/heads/")
+        .or_else(|| full.strip_prefix("refs/remotes/"))
+        .unwrap_or(full)
+}
+
 fn tree_of(git: &Git, rev: &str) -> Result<Option<String>> {
     git.resolve(&format!("{rev}^{{tree}}"))
 }
 
-/// Whether `b` (a branch name or oid) is merged into any of `into`. Each rule is tried against
-/// every candidate before moving to the next rule.
+/// Whether `b` (a full refname or oid) is merged into any of `into` (full refnames, so a tag
+/// can't shadow a branch). Each rule is tried against every candidate before moving to the next
+/// rule. `Merged::into` is the short name.
 pub fn check(git: &Git, b: &str, into: &[String], depth: Depth) -> Result<Option<Merged>> {
     let Some(b_oid) = git.resolve(&format!("{b}^{{commit}}"))? else {
         return Ok(Some(Merged {
             rule: MergedRule::Unborn,
-            into: into.first().cloned().unwrap_or_default(),
+            into: into
+                .first()
+                .map(|m| short_ref(m).to_string())
+                .unwrap_or_default(),
         }));
     };
     let mut targets = Vec::new();
@@ -152,7 +174,7 @@ pub fn check(git: &Git, b: &str, into: &[String], depth: Depth) -> Result<Option
     let hit = |rule, m: &String| {
         Ok(Some(Merged {
             rule,
-            into: m.clone(),
+            into: short_ref(m).to_string(),
         }))
     };
 
@@ -216,14 +238,14 @@ mod tests {
     }
 
     fn main_only() -> Vec<String> {
-        vec!["main".into()]
+        vec!["refs/heads/main".into()]
     }
 
     #[test]
     fn fresh_branch_is_ancestor() {
         let (t, git) = setup();
         t.git(&t.main(), &["branch", "fresh"]);
-        let m = check(&git, "fresh", &main_only(), Depth::Cheap)
+        let m = check(&git, "refs/heads/fresh", &main_only(), Depth::Cheap)
             .unwrap()
             .unwrap();
         assert_eq!(m.rule, MergedRule::Ancestor);
@@ -236,7 +258,7 @@ mod tests {
         let wt = t.add_worktree("feat", "feat");
         t.commit(&wt, "f.txt", "feature\n", "feature");
         assert_eq!(
-            check(&git, "feat", &main_only(), Depth::Full).unwrap(),
+            check(&git, "refs/heads/feat", &main_only(), Depth::Full).unwrap(),
             None
         );
     }
@@ -249,7 +271,7 @@ mod tests {
         t.git(&wt, &["rm", "-q", "f.txt"]);
         t.git(&wt, &["commit", "-q", "-m", "remove"]);
         t.commit(&t.main(), "m.txt", "m\n", "main moves on");
-        let m = check(&git, "feat", &main_only(), Depth::Cheap)
+        let m = check(&git, "refs/heads/feat", &main_only(), Depth::Cheap)
             .unwrap()
             .unwrap();
         assert_eq!(m.rule, MergedRule::NoNetChanges);
@@ -265,10 +287,10 @@ mod tests {
         t.git(&t.main(), &["commit", "-q", "-m", "squash feat"]);
         t.commit(&t.main(), "later.txt", "later\n", "main moves on");
         assert_eq!(
-            check(&git, "feat", &main_only(), Depth::Cheap).unwrap(),
+            check(&git, "refs/heads/feat", &main_only(), Depth::Cheap).unwrap(),
             None
         );
-        let m = check(&git, "feat", &main_only(), Depth::Full)
+        let m = check(&git, "refs/heads/feat", &main_only(), Depth::Full)
             .unwrap()
             .unwrap();
         assert_eq!(m.rule, MergedRule::MergeTree);
@@ -283,7 +305,7 @@ mod tests {
         t.git(&t.main(), &["merge", "-q", "--squash", "feat"]);
         t.git(&t.main(), &["commit", "-q", "-m", "squash feat"]);
         t.commit(&t.main(), "a.txt", "three\n", "edit same lines");
-        let m = check(&git, "feat", &main_only(), Depth::Full)
+        let m = check(&git, "refs/heads/feat", &main_only(), Depth::Full)
             .unwrap()
             .unwrap();
         assert_eq!(m.rule, MergedRule::Cherry);
@@ -306,8 +328,16 @@ mod tests {
             source: BaseSource::MainCheckout,
         };
         let c = candidates(&git, &base, "origin").unwrap();
-        assert_eq!(c, vec!["main".to_string(), "origin/main".to_string()]);
-        let m = check(&git, "feat", &c, Depth::Cheap).unwrap().unwrap();
+        assert_eq!(
+            c,
+            vec![
+                "refs/heads/main".to_string(),
+                "refs/remotes/origin/main".to_string()
+            ]
+        );
+        let m = check(&git, "refs/heads/feat", &c, Depth::Cheap)
+            .unwrap()
+            .unwrap();
         assert_eq!(m.into, "origin/main");
     }
 
@@ -327,7 +357,7 @@ mod tests {
                 wt.to_str().unwrap(),
             ],
         );
-        let m = check(&git, "fresh", &main_only(), Depth::Full)
+        let m = check(&git, "refs/heads/fresh", &main_only(), Depth::Full)
             .unwrap()
             .unwrap();
         assert_eq!(m.rule, MergedRule::Unborn);

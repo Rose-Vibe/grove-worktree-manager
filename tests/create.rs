@@ -139,6 +139,11 @@ fn new_rejects_bad_names_and_collisions() {
         .stderr(contains("grove wt checkout taken"));
 
     // An empty leftover dir is reused; one with content is refused.
+    let leftover = repo.join("worktrees").join("left");
+    fs::create_dir_all(&leftover).unwrap();
+    let (reused, _) = new_wt(&env, &repo, &["left"]);
+    assert!(same_path(&reused, &leftover));
+    assert!(reused.join(".git").is_file());
     fs::create_dir_all(repo.join("worktrees").join("Stray")).unwrap();
     fs::write(repo.join("worktrees").join("Stray").join("x"), "x").unwrap();
     env.grove(&repo)
@@ -218,8 +223,19 @@ fn base_cascade_with_remote() {
 
     // --no-fetch uses the stale remote-tracking ref.
     env.remote_commit("alpha", "main", "r2.txt", "remote 2");
-    let (b, _) = new_wt(&env, &repo, &["b", "--no-fetch"]);
+    let (b, stderr) = new_wt(&env, &repo, &["b", "--no-fetch"]);
     assert_eq!(rev(&env, &b, "HEAD"), ahead);
+    assert!(!stderr.contains("not on origin/main"), "{stderr}");
+
+    // The local branch has commits the remote lacks: origin/main is still used, with a warning.
+    env.git(&main, &["merge", "-q", "--ff-only", "origin/main"]);
+    env.commit_file(&main, "local.txt", "l\n", "local only");
+    let (lb, stderr) = new_wt(&env, &repo, &["lb", "--no-fetch"]);
+    assert_eq!(rev(&env, &lb, "HEAD"), ahead);
+    assert!(
+        stderr.contains("local main has 1 commit(s) not on origin/main"),
+        "{stderr}"
+    );
 
     // --base with a local branch, `origin`, and a tag.
     let (c, _) = new_wt(

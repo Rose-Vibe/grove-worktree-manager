@@ -249,6 +249,13 @@ pub fn classify(
         }
     }
 
+    for n in &wt.nested {
+        a.block(format!(
+            "contains registered worktree {}; remove it first",
+            n.display()
+        ));
+    }
+
     if !wt.exists() {
         a.missing = true;
         a.note("dir is missing; unregistering it");
@@ -293,6 +300,17 @@ pub fn classify(
                     ));
                 }
                 Disposition::Force => a.note(format!("discarding {dirty} uncommitted change(s)")),
+            }
+        }
+        if d != Disposition::Force {
+            let mut skip = wt.nested.clone();
+            skip.extend(worktree::submodule_paths(&wt.path)?);
+            for r in worktree::nested_repos(&wt.path, &skip)? {
+                let rel = paths::strip_prefix(&r, &wt.path).unwrap_or(r);
+                a.block(format!(
+                    "contains a nested git repo at {} that isn't a submodule; its history and files would be lost (a WIP commit saves only its commit id); pass --force to delete it",
+                    rel.display()
+                ));
             }
         }
     }
@@ -790,7 +808,12 @@ fn delete_branch(
         return Ok(None);
     }
     let merged = match merged_into {
-        Some(into) => crate::merged::check(&git, branch, &[into.to_string()], Depth::Full)?,
+        Some(into) => crate::merged::check(
+            &git,
+            &format!("refs/heads/{branch}"),
+            &[format!("refs/heads/{into}")],
+            Depth::Full,
+        )?,
         None => {
             let main_branch = state.main().branch.clone();
             worktree::merged_for(&git, wt, main_branch.as_deref(), repo, Depth::Full)?

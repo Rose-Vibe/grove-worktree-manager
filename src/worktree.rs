@@ -230,6 +230,9 @@ pub struct Worktree {
     pub merged: Option<Merged>,
     /// The worktree's `wip/` branch, if it exists.
     pub wip_branch: Option<String>,
+    /// Other registered checkouts strictly inside this one's dir.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nested: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -418,6 +421,7 @@ impl RepoState {
                 status_error: None,
                 merged: None,
                 wip_branch: None,
+                nested: Vec::new(),
             };
             let wip = settings.wip_branch_for(&wt.wip_key());
             if branches.contains(&wip) {
@@ -439,6 +443,18 @@ impl RepoState {
                 wt.merged = merged_for(&git, &wt, main_branch.as_deref(), repo, depth)?;
             }
             worktrees.push(wt);
+        }
+        let all: Vec<PathBuf> = raw
+            .iter()
+            .filter(|r| !r.bare)
+            .map(|r| r.path.clone())
+            .collect();
+        for wt in &mut worktrees {
+            wt.nested = all
+                .iter()
+                .filter(|p| !paths::eq(p, &wt.path) && paths::starts_with(p, &wt.path))
+                .cloned()
+                .collect();
         }
         // git lists linked worktrees in admin-dir enumeration order, which isn't stable.
         if worktrees.len() > 1 {
@@ -490,15 +506,107 @@ fn local_branches(git: &Git) -> Result<BTreeSet<String>> {
     Ok(out.lines().map(String::from).collect())
 }
 
+/// `git status` with every config-dependent filter overridden, so `status.showUntrackedFiles`,
+/// `diff.ignoreSubmodules` and `submodule.<name>.ignore` can't hide work.
+pub const STATUS_ARGS: &[&str] = &[
+    "status",
+    "--porcelain=v2",
+    "-z",
+    "--untracked-files=all",
+    "--ignore-submodules=none",
+    "--no-renames",
+];
+
 pub fn read_status(path: &Path) -> Result<Status> {
     let raw = Git::new(path)
         .read_only()
-        .run(["status", "--porcelain=v2", "-z"])
+        .run(STATUS_ARGS)
         .with_context(|| format!("reading status of {}", path.display()))?;
     Ok(Status {
         dirty: count_status_entries(&raw),
         fingerprint: plan::fingerprint(&raw),
     })
+}
+
+/// The submodule paths `.gitmodules` in `root` declares, as absolute paths.
+pub fn submodule_paths(root: &Path) -> Result<Vec<PathBuf>> {
+    if !root.join(".gitmodules").is_file() {
+        return Ok(Vec::new());
+    }
+    let out = Git::new(root).output([
+        "config",
+        "-f",
+        ".gitmodules",
+        "-z",
+        "--get-regexp",
+        r"^submodule\..*\.path$",
+    ])?;
+    // Exit 1 means no matches.
+    if !out.success() && out.code != Some(1) {
+        anyhow::bail!(
+            "reading {}: {}",
+            root.join(".gitmodules").display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter_map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            let (_, value) = entry.split_once('\n')?;
+            (!value.is_empty()).then(|| paths::normalize(&root.join(value)))
+        })
+        .collect())
+}
+
+/// Submodules of the checkout at `root` whose repos exist: a declared path holding a `.git`, or
+/// anything under `<git_dir>/modules` (which also keeps the repos of deinitialized submodules).
+pub fn initialized_submodules(root: &Path, git_dir: Option<&Path>) -> Result<Vec<String>> {
+    let mut out: Vec<String> = submodule_paths(root)?
+        .iter()
+        .filter(|p| p.join(".git").symlink_metadata().is_ok())
+        .map(|p| {
+            paths::strip_prefix(p, root)
+                .unwrap_or_else(|| p.clone())
+                .display()
+                .to_string()
+        })
+        .collect();
+    if let Some(modules) = git_dir.map(|d| d.join("modules"))
+        && modules.is_dir()
+        && !paths::is_empty_dir(&modules)
+        && out.is_empty()
+    {
+        out.push(format!("repos in {}", modules.display()));
+    }
+    Ok(out)
+}
+
+/// Dirs strictly below `root` that hold a `.git` file or dir, other than those in `skip`. Links
+/// aren't followed, and nothing below a found repo or a skipped dir is searched.
+pub fn nested_repos(root: &Path, skip: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut it = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter();
+    while let Some(entry) = it.next() {
+        let entry = entry.with_context(|| format!("searching {}", root.display()))?;
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let p = entry.path();
+        if entry.file_name() == ".git" || skip.iter().any(|s| paths::eq(s, p)) {
+            it.skip_current_dir();
+            continue;
+        }
+        if p.join(".git").symlink_metadata().is_ok() {
+            found.push(p.to_path_buf());
+            it.skip_current_dir();
+        }
+    }
+    Ok(found)
 }
 
 /// Whether `wt`'s branch (or detached HEAD) is merged into its base.
@@ -511,7 +619,7 @@ pub fn merged_for(
 ) -> Result<Option<Merged>> {
     let remote = &repo.settings().branch.remote;
     let b = match (&wt.branch, wt.detached, &wt.head) {
-        (Some(b), false, _) => b.clone(),
+        (Some(b), false, _) => format!("refs/heads/{b}"),
         (_, _, Some(head)) => head.clone(),
         _ => return Ok(None),
     };

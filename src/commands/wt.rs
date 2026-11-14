@@ -514,6 +514,8 @@ pub fn merge(ctx: &Context, global: &GlobalArgs, req: &MergeRequest) -> Result<(
         removed: None,
     };
     let where_ = checkout.map_or(String::new(), |c| format!(" in {}", c.path.display()));
+    // A tag with the branch's name would win over a short name.
+    let b_ref = format!("refs/heads/{branch}");
     if req.dry_run {
         if global.json {
             ui::print_json(&out)?;
@@ -532,12 +534,12 @@ pub fn merge(ctx: &Context, global: &GlobalArgs, req: &MergeRequest) -> Result<(
     match (method, checkout) {
         (MergeMethod::UpToDate, _) => {}
         (MergeMethod::FastForward, Some(c)) => Git::new(&c.path)
-            .forward(["merge", "--ff-only", &branch])
+            .forward(["merge", "--ff-only", &b_ref])
             .with_context(|| {
                 format!("fast-forwarding {into} to {branch} failed; rebase {branch} onto {into} and retry, or pass --merge")
             })?,
         (MergeMethod::Merge, Some(c)) => {
-            if let Err(e) = Git::new(&c.path).forward(["merge", "--no-ff", "--no-edit", &branch]) {
+            if let Err(e) = Git::new(&c.path).forward(["merge", "--no-ff", "--no-edit", &b_ref]) {
                 // The checkout was clean, so aborting restores it exactly.
                 let aborted = c
                     .git_dir

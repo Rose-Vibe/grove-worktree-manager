@@ -295,6 +295,42 @@ fn rename_refuses_an_existing_target_before_running_hooks() {
         .code(1);
 }
 
+#[test]
+fn rename_refuses_an_entry_named_like_the_new_main_checkout() {
+    let env = TestEnv::new();
+    let parent = env.path("p");
+    let repo = env.repo_with_config(&parent, "delta", RENAME_HOOKS);
+    fs::create_dir_all(repo.join("echo")).unwrap();
+    env.write(&repo.join("foxtrot"), "notes file");
+    for new in ["foxtrot", "echo"] {
+        env.grove(&env.outside())
+            .args(["--repo", repo.to_str().unwrap(), "repo", "rename", new])
+            .assert()
+            .code(1)
+            .stderr(contains("already exists"));
+        env.grove(&env.outside())
+            .args([
+                "--repo",
+                repo.to_str().unwrap(),
+                "repo",
+                "rename",
+                new,
+                "--dry-run",
+            ])
+            .assert()
+            .code(1)
+            .stderr(contains("already exists"));
+    }
+    assert!(env.main_of(&repo).join(".git").is_dir());
+    assert_eq!(
+        fs::read_to_string(repo.join("foxtrot")).unwrap(),
+        "notes file"
+    );
+    assert!(repo.join("echo").is_dir());
+    assert!(!parent.join("before.txt").exists());
+    assert!(!parent.join("foxtrot").exists() && !parent.join("echo").exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn rename_rolls_back_the_main_checkout_when_the_repo_dir_is_in_use() {
@@ -640,6 +676,71 @@ fn remove_lock_blocks_even_force() {
         ],
     );
     let out = remove(&env, &root, &["alpha", "--yes"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(!repo.exists());
+}
+
+#[test]
+#[ignore = "fixed in the next commit"]
+fn remove_reports_nested_worktrees_and_ignored_files() {
+    let env = TestEnv::new();
+    let root = env.root("r", "");
+    let remote = env.bare_remote("alpha");
+    let repo = env.clone_repo(&root, "alpha", &remote, "");
+    let main = env.main_of(&repo);
+    env.commit_file(&main, ".gitignore", "*.log\n.claude/\n", "ignores");
+    env.git(&main, &["push", "-q", "origin", "main"]);
+    env.write(&main.join("a.log"), "x");
+    env.write(&main.join("b.log"), "x");
+    let a = new_wt(&env, &repo, "a");
+    let inner = a.join(".claude").join("worktrees").join("inner");
+    env.git(
+        &a,
+        &["worktree", "add", "-q", "--detach", inner.to_str().unwrap()],
+    );
+
+    let out = remove(&env, &root, &["alpha", "--dry-run", "--json"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["plan"]["verdict"], "remove");
+    let ignored = v["plan"]["ignored"].as_array().unwrap();
+    let main_count = ignored
+        .iter()
+        .find(|e| common::same_path(Path::new(e["checkout"].as_str().unwrap()), &main))
+        .unwrap();
+    assert_eq!(main_count["count"], 2);
+    let notes = v["plan"]["notes"].to_string();
+    assert!(notes.contains("inner"), "{notes}");
+
+    let out = remove(&env, &root, &["alpha", "--dry-run"]);
+    let err = stderr_of(&out);
+    assert!(err.contains("2 ignored"), "{err}");
+    assert!(err.contains("registered worktree"), "{err}");
+
+    let out = remove(&env, &root, &["alpha", "--yes"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(!repo.exists());
+}
+
+#[test]
+#[ignore = "fixed in the next commit"]
+fn remove_blocks_initialized_submodules_until_forced() {
+    let env = TestEnv::new();
+    let root = env.root("r", "");
+    let remote = env.bare_remote("alpha");
+    let repo = env.clone_repo(&root, "alpha", &remote, "");
+    let main = env.main_of(&repo);
+    let src = env.main_of(&env.repo(&env.dir, "subsrc"));
+    env.git(
+        &main,
+        &["submodule", "add", "-q", src.to_str().unwrap(), "sub"],
+    );
+    env.git(&main, &["commit", "-q", "-m", "add submodule"]);
+    env.git(&main, &["push", "-q", "origin", "main"]);
+
+    assert_blocked(&remove(&env, &root, &["alpha", "--yes"]), "submodule");
+    assert!(repo.is_dir());
+    let out = remove(&env, &root, &["alpha", "--force", "--yes"]);
     assert!(out.status.success(), "{}", stderr_of(&out));
     assert!(!repo.exists());
 }

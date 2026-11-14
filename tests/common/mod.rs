@@ -134,6 +134,14 @@ impl TestEnv {
         self.command(env!("CARGO_BIN_EXE_grove"), cwd)
     }
 
+    /// [`TestEnv::grove`] as a plain `std::process::Command`, for spawning without waiting.
+    pub fn grove_std(&self, cwd: &Path) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_grove"));
+        cmd.current_dir(cwd);
+        self.isolate(&mut cmd);
+        cmd
+    }
+
     /// Any program, with the same isolated environment as [`TestEnv::grove`].
     pub fn command(&self, program: impl AsRef<std::ffi::OsStr>, cwd: &Path) -> assert_cmd::Command {
         let mut std_cmd = Command::new(program);

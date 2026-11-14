@@ -227,6 +227,36 @@ fn remove_is_blocked_by_an_unrelated_live_lock() {
     assert!(path.exists());
 }
 
+#[test]
+fn cleanup_dir_deletes_only_an_empty_dir() {
+    let env = TestEnv::new();
+    let cleanup = |dir: &Path| {
+        env.grove(&env.outside())
+            .args(["hook", "cleanup-dir"])
+            .arg(dir)
+            .assert()
+            .success();
+    };
+    let empty = env.path("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    cleanup(&empty);
+    assert!(!empty.exists());
+
+    let full = env.path("full");
+    env.write(&full.join("keep.txt"), "keep");
+    cleanup(&full);
+    assert_eq!(
+        std::fs::read_to_string(full.join("keep.txt")).unwrap(),
+        "keep"
+    );
+
+    cleanup(&env.path("missing"));
+    let log = std::fs::read_to_string(hook_log(&env)).unwrap();
+    assert!(log.contains("empty: deleted"), "{log}");
+    assert!(log.contains("full: no longer empty; left alone"), "{log}");
+    assert!(log.contains("missing: already gone"), "{log}");
+}
+
 /// Claude Code runs the hook through a shell whose cwd is the worktree being removed, and
 /// Windows can't delete a process's cwd until that shell exits.
 #[test]
