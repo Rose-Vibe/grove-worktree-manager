@@ -1430,6 +1430,36 @@ fn removal_aborts_when_before_hooks_move_head() {
     );
 }
 
+#[test]
+fn removal_aborts_when_before_hooks_make_an_ignored_nested_repo() {
+    let env = TestEnv::new();
+    let repo = env.repo_with_config(
+        &env.dir,
+        "alpha",
+        "[hooks]\nbefore-worktree-remove = ['git init -q vendor/lib && git -C vendor/lib commit -q --allow-empty -m hookwork']\n",
+    );
+    env.commit_file(&env.main_of(&repo), ".gitignore", "vendor/\n", "ignore");
+    for (name, args) in [("a", vec![]), ("aw", vec!["--wip"])] {
+        let wt = new_wt(&env, &repo, name);
+        env.grove(&repo)
+            .args(["wt", "rm", name])
+            .args(&args)
+            .assert()
+            .code(1)
+            .stderr(contains("nested git repo appeared"))
+            .stderr(contains("lib"));
+        assert!(registered(&env, &repo, &wt));
+        assert_eq!(
+            env.git(
+                &wt.join("vendor").join("lib"),
+                &["log", "-1", "--format=%s"]
+            ),
+            "hookwork"
+        );
+        assert!(!env.admin_dir(&wt).join("locked").exists());
+    }
+}
+
 fn hold_lock(path: &Path) -> fs::File {
     let f = fs::File::options()
         .create(true)

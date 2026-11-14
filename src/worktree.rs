@@ -259,7 +259,7 @@ impl Status {
             list.push_str(&format!(", and {} more", self.hidden.len() - SHOWN));
         }
         format!(
-            " (including {} edited skip-worktree or assume-unchanged file(s) `git status` doesn't show: {list})",
+            " (including {} edited skip-worktree or assume-unchanged file(s) `git status` doesn't show: {list}; under core.autocrlf, an unedited file committed with CRLF line endings also shows here)",
             self.hidden.len()
         )
     }
@@ -765,8 +765,8 @@ pub fn initialized_submodules(root: &Path, git_dir: Option<&Path>) -> Result<Vec
 }
 
 /// Dirs strictly below `root` holding a `.git` entry of any type, other than those in `skip`.
-/// Links and other reparse points aren't followed, and nothing below a found repo or a skipped
-/// dir is searched. Entries that vanish mid-walk are skipped; any other io error ends the walk.
+/// Links ([`paths::is_link`]) aren't followed, and nothing below a found repo or a skipped dir is
+/// searched. Entries that vanish mid-walk are skipped; any other io error ends the walk.
 pub fn nested_repos(root: &Path, skip: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut found = Vec::new();
@@ -790,9 +790,10 @@ pub fn nested_repos(root: &Path, skip: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 has_git = true;
                 continue;
             }
-            match is_plain_dir(&entry) {
-                Ok(true) => children.push(entry.path()),
-                Ok(false) => {}
+            // On Windows the type comes from the directory listing; no extra syscall.
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() && !paths::is_link(&ft) => children.push(entry.path()),
+                Ok(_) => {}
                 Err(e) if gone(&e) => {}
                 Err(e) => {
                     return Err(e).with_context(|| format!("reading {}", entry.path().display()));
@@ -813,24 +814,6 @@ pub fn nested_repos(root: &Path, skip: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// A real directory, not a link, junction or other reparse point. Uses only the data the
-/// directory listing already returned.
-fn is_plain_dir(entry: &std::fs::DirEntry) -> std::io::Result<bool> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const DIRECTORY: u32 = 0x10;
-        const REPARSE_POINT: u32 = 0x400;
-        // Cheap on Windows: filled from the FindNextFile data.
-        let attrs = entry.metadata()?.file_attributes();
-        Ok(attrs & DIRECTORY != 0 && attrs & REPARSE_POINT == 0)
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(entry.file_type()?.is_dir())
-    }
-}
-
 /// Whether `wt`'s branch (or detached HEAD) is merged into its base.
 pub fn merged_for(
     git: &Git,
@@ -839,12 +822,25 @@ pub fn merged_for(
     repo: &Repo,
     depth: Depth,
 ) -> Result<Option<Merged>> {
-    let remote = &repo.settings().branch.remote;
     let b = match (&wt.branch, wt.detached, &wt.head) {
         (Some(b), false, _) => format!("refs/heads/{b}"),
         (_, _, Some(head)) => head.clone(),
         _ => return Ok(None),
     };
+    merged_at(git, wt, &b, main_branch, repo, depth)
+}
+
+/// [`merged_for`] with B given as `b` (a full refname or oid) instead of read from `wt`; the base
+/// is still resolved from `wt`'s branch.
+pub fn merged_at(
+    git: &Git,
+    wt: &Worktree,
+    b: &str,
+    main_branch: Option<&str>,
+    repo: &Repo,
+    depth: Depth,
+) -> Result<Option<Merged>> {
+    let remote = &repo.settings().branch.remote;
     let Some(base) = merged::resolve_base(git, wt.branch.as_deref(), main_branch, remote)? else {
         return Ok(None);
     };
@@ -852,7 +848,7 @@ pub fn merged_for(
         return Ok(None);
     }
     let into = merged::candidates(git, &base, remote)?;
-    merged::check(git, &b, &into, depth)
+    merged::check(git, b, &into, depth)
 }
 
 #[cfg(test)]

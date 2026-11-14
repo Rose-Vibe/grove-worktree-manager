@@ -253,7 +253,10 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
 - Status also counts edits `git status` hides: a skip-worktree or assume-unchanged file that exists
   on disk and differs from its index entry (compared with `git hash-object`, so autocrlf and
   `.gitattributes` filters apply). Flagged files absent from disk, e.g. outside a sparse checkout,
-  don't count. `--wip` saves these edits too; the worktree's own index keeps its flags.
+  don't count. `--wip` saves these edits too; the worktree's own index keeps its flags. A
+  flagged file committed with CRLF line endings reads as edited under `core.autocrlf` even when it
+  isn't, since the clean filter converts it to LF before hashing; `--wip` or `--force` gets past
+  it.
 - These checks and the WIP staging run with `core.fsmonitor=false`, so a stale fsmonitor daemon
   can't hide changes.
 - Repair only happens while actually removing an explicit `wt rm <name>` target whose dir has no
@@ -269,8 +272,11 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
 - When either lock file is held by another grove process, grove prints
   `waiting for <lock file> (held by another grove process)` and waits.
 - The nested-repo search walks the whole worktree, ignored dirs included, without following links
-  or junctions. It runs outside both locks. If a dir can't be read, only that worktree is blocked
-  (prune keeps it), with the error in the reason.
+  or junctions. Other reparse points, such as OneDrive placeholders, are searched like plain dirs,
+  since deletion goes through them too. It runs outside both locks. If a dir can't be read, only
+  that worktree is blocked (prune keeps it), with the error in the reason. Under the default
+  disposition and `--wip`, it runs again after the before-worktree-remove hooks, and `wt merge`
+  runs it again after merging.
 - Right before `git worktree remove`, after the before-worktree-remove hooks and any WIP commit,
   grove re-reads the status and HEAD. If either changed since the check (or the status since the
   WIP commit), nothing is removed and the command exits 1. Under `--wip`, new commits on the

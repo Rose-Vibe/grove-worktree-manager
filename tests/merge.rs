@@ -45,6 +45,40 @@ fn ff_only_into_checked_out_main_then_removes() {
 }
 
 #[test]
+fn nested_repo_made_during_the_merge_keeps_the_worktree() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    env.commit_file(&main, ".gitignore", "vendor/\n", "ignore");
+    let wt = new_wt(&env, &repo, "feat", &[]);
+    env.commit_file(&wt, "f.txt", "f\n", "feature");
+    let lib = wt.join("vendor").join("lib");
+    let lib_arg = lib.to_string_lossy().replace('\\', "/");
+    // A git post-merge hook in the checkout being merged into, run after grove's pre-check.
+    let hook = main.join(".git").join("hooks").join("post-merge");
+    env.write(
+        &hook,
+        &format!(
+            "#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\ngit init -q '{lib_arg}' && git -C '{lib_arg}' commit -q --allow-empty -m hookwork\n"
+        ),
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    env.grove(&repo)
+        .args(["wt", "merge", "feat"])
+        .assert()
+        .code(4)
+        .stderr(contains("merged, but kept"))
+        .stderr(contains("nested git repo"));
+    assert!(lib.join(".git").exists());
+    assert!(wt.exists());
+    assert!(branch_exists(&env, &repo, "feat"));
+}
+
+#[test]
 fn merges_the_branch_not_a_tag_with_the_same_name() {
     let env = TestEnv::new();
     let repo = env.repo(&env.dir, "alpha");

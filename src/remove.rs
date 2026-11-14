@@ -125,7 +125,7 @@ pub struct Assessment {
     pub merged: Option<Merged>,
     /// The nested-repo walk's result; `None` when it didn't run.
     #[serde(skip)]
-    pub nested_scan: Option<NestedScan>,
+    nested_scan: Option<NestedScan>,
     #[serde(skip)]
     blocked: bool,
     #[serde(skip)]
@@ -181,9 +181,6 @@ pub struct RemoveOptions {
     /// Run `git worktree repair` on the target when its `.git` file is gone (explicit `wt rm`
     /// only). Never applies to dry runs, which don't call [`remove`].
     pub repair: bool,
-    /// A nested-repo walk of the target already done by this command (`wt merge`'s pre-check),
-    /// used instead of walking it again.
-    pub nested_scan: Option<NestedScan>,
 }
 
 /// The nested repos the walk found, or why it couldn't finish.
@@ -199,7 +196,6 @@ impl RemoveOptions {
             min_age: Duration::ZERO,
             merged_into: None,
             repair: false,
-            nested_scan: None,
         }
     }
 
@@ -229,6 +225,13 @@ fn on_no_branch(git: &Git, oid: &str) -> Result<bool> {
         "refs/heads/",
     ])?;
     Ok(out.is_empty())
+}
+
+/// Walks `wt` for nested repos, skipping registered worktrees and declared submodules.
+fn scan_nested(wt: &Worktree) -> Result<NestedScan> {
+    let mut skip = wt.nested.clone();
+    skip.extend(worktree::submodule_paths(&wt.path)?);
+    Ok(worktree::nested_repos(&wt.path, &skip).map_err(|e| format!("{e:#}")))
 }
 
 /// A registered worktree whose dir exists without a `.git` of its own: `git worktree repair`
@@ -368,14 +371,7 @@ fn classify_with(
             }
         }
         if d != Disposition::Force {
-            let scan = match &opts.nested_scan {
-                Some(s) => s.clone(),
-                None => {
-                    let mut skip = wt.nested.clone();
-                    skip.extend(worktree::submodule_paths(&wt.path)?);
-                    worktree::nested_repos(&wt.path, &skip).map_err(|e| format!("{e:#}"))
-                }
-            };
+            let scan = scan_nested(wt)?;
             match &scan {
                 Ok(found) => {
                     for r in found {
@@ -745,6 +741,37 @@ fn head_moved(wt: &Worktree, now: &Head, d: Disposition) -> Option<String> {
     ))
 }
 
+/// Why `wt` now fails the nested-repo check it passed when classified, if it does.
+fn new_nested_repos(wt: &Worktree, a: &Assessment) -> Result<Option<String>> {
+    let before: &[PathBuf] = match &a.nested_scan {
+        Some(Ok(found)) => found,
+        _ => &[],
+    };
+    Ok(match scan_nested(wt)? {
+        Ok(now) => {
+            let new: Vec<String> = now
+                .iter()
+                .filter(|p| !before.iter().any(|b| paths::eq(b, p)))
+                .map(|p| {
+                    paths::strip_prefix(p, &wt.path)
+                        .unwrap_or(p.clone())
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            (!new.is_empty()).then(|| {
+                format!(
+                    "a nested git repo appeared after it was checked (e.g. made by a before-worktree-remove hook): {}",
+                    new.join(", ")
+                )
+            })
+        }
+        Err(e) => Some(format!(
+            "couldn't search it for nested git repos after the before-worktree-remove hooks ({e})"
+        )),
+    })
+}
+
 /// Moves the process out of `dir` (to `to`) so the dir can be deleted.
 fn leave_dir(dir: &Path, to: &Path) {
     if let Ok(cwd) = std::env::current_dir()
@@ -777,6 +804,7 @@ fn execute(
     env.slot = wt.slot;
     env.disposition = Some(opts.disposition);
     let hook_cwd = if wt.exists() { &wt.path } else { &repo.dir };
+    let hooks_ran = runner.will_run(HookEvent::BeforeWorktreeRemove);
     runner.run_before(HookEvent::BeforeWorktreeRemove, hook_cwd, &env)?;
 
     leave_dir(&wt.path, &repo.dir);
@@ -785,6 +813,10 @@ fn execute(
     let head = if recheck {
         let now = read_head(&wt.path)?;
         if let Some(why) = head_moved(wt, &now, opts.disposition) {
+            return Ok(Executed::Changed(why));
+        }
+        // Status can't see a repo created inside an ignored dir.
+        if hooks_ran && let Some(why) = new_nested_repos(wt, a)? {
             return Ok(Executed::Changed(why));
         }
         now.oid
@@ -971,14 +1003,17 @@ fn delete_branch(
         return Ok(None);
     }
     let git = repo.git();
+    let full = format!("refs/heads/{branch}");
     if git
         .config_get(&format!("branch.{branch}.grove-created"))?
         .as_deref()
         != Some("true")
-        || !git.ref_exists(&format!("refs/heads/{branch}"))?
     {
         return Ok(None);
     }
+    let Some(oid) = git.resolve(&full)? else {
+        return Ok(None);
+    };
     let elsewhere = state
         .worktrees
         .iter()
@@ -986,25 +1021,51 @@ fn delete_branch(
     if elsewhere {
         return Ok(None);
     }
+    // Checked at `oid`, not the ref, so the delete below can't remove commits nobody checked.
     let merged = match merged_into {
-        Some(into) => crate::merged::check(
-            &git,
-            &format!("refs/heads/{branch}"),
-            &[format!("refs/heads/{into}")],
-            Depth::Full,
-        )?,
+        Some(into) => {
+            crate::merged::check(&git, &oid, &[format!("refs/heads/{into}")], Depth::Full)?
+        }
         None => {
             let main_branch = state.main().branch.clone();
-            worktree::merged_for(&git, wt, main_branch.as_deref(), repo, Depth::Full)?
+            worktree::merged_at(&git, wt, &oid, main_branch.as_deref(), repo, Depth::Full)?
         }
     };
     if merged.is_none() {
         ui::info(format!("kept branch {branch} (not merged)"));
         return Ok(None);
     }
-    git.run(["branch", "-D", branch])
-        .with_context(|| format!("deleting branch {branch}"))?;
+    if let Some(why) = delete_branch_at(&git, branch, &oid)? {
+        ui::info(format!("kept branch {branch} ({why})"));
+        return Ok(None);
+    }
     Ok(Some(branch.to_string()))
+}
+
+/// Deletes `refs/heads/<branch>` only if it still points at `oid`, plus its `branch.<b>.*`
+/// config as `git branch -D` would. Returns why it was kept instead, if it was.
+fn delete_branch_at(git: &Git, branch: &str, oid: &str) -> Result<Option<&'static str>> {
+    let full = format!("refs/heads/{branch}");
+    // `update-ref -d` doesn't refuse a checked-out branch the way `git branch -D` does.
+    let checked_out = worktree::list_raw(git)?
+        .iter()
+        .any(|w| w.branch.as_deref() == Some(full.as_str()));
+    if checked_out {
+        return Ok(Some("checked out elsewhere"));
+    }
+    let out = git.output(["update-ref", "-d", &full, oid])?;
+    if !out.success() {
+        if git.resolve(&full)?.is_some_and(|now| now != oid) {
+            return Ok(Some("branch moved after it was checked"));
+        }
+        bail!(
+            "deleting branch {branch}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    // Fails when there is no such section, which leaves nothing to clean up.
+    let _ = git.output(["config", "--remove-section", &format!("branch.{branch}")]);
+    Ok(None)
 }
 
 fn is_wip_branch(repo: &Repo, branch: &str) -> bool {
@@ -1016,4 +1077,39 @@ fn is_wip_branch(repo: &Repo, branch: &str) -> bool {
         .next()
         .unwrap_or_default();
     branch.starts_with("wip/") || (!prefix.is_empty() && branch.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempRepo;
+
+    #[test]
+    fn branch_delete_keeps_a_branch_that_moved_or_is_checked_out() {
+        let t = TempRepo::new();
+        let main = t.main();
+        let git = Git::new(&main);
+        let checked = t.git(&main, &["rev-parse", "HEAD"]);
+
+        t.git(&main, &["branch", "moved"]);
+        t.git(&main, &["config", "branch.moved.grove-created", "true"]);
+        let wt = t.add_worktree("tmp", "tmp");
+        let newer = t.commit(&wt, "n.txt", "n\n", "newer");
+        t.git(&main, &["update-ref", "refs/heads/moved", &newer]);
+        assert_eq!(
+            delete_branch_at(&git, "moved", &checked).unwrap(),
+            Some("branch moved after it was checked")
+        );
+        assert_eq!(t.git(&main, &["rev-parse", "moved"]), newer);
+
+        let elsewhere = t.git(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            delete_branch_at(&git, "tmp", &elsewhere).unwrap(),
+            Some("checked out elsewhere")
+        );
+
+        assert_eq!(delete_branch_at(&git, "moved", &newer).unwrap(), None);
+        assert!(!git.ref_exists("refs/heads/moved").unwrap());
+        assert_eq!(git.config_get("branch.moved.grove-created").unwrap(), None);
+    }
 }

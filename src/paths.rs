@@ -137,6 +137,14 @@ pub fn is_empty_dir(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none())
 }
 
+/// Whether a dir entry is a link: a symlink or a junction. Every tree walk and delete in grove
+/// uses this definition. It matches `std::fs::remove_dir_all`, which removes links without
+/// following them but descends into other reparse points, such as cloud-files placeholders
+/// (OneDrive), so walks must look inside those too.
+pub fn is_link(ft: &std::fs::FileType) -> bool {
+    ft.is_symlink()
+}
+
 /// A junction or symlink found inside a tree.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Link {
@@ -158,8 +166,8 @@ pub fn find_links(root: &Path) -> Result<Vec<Link>> {
     let mut links = Vec::new();
     for entry in walker {
         let entry = entry.with_context(|| format!("walking {}", root.display()))?;
-        if entry.path_is_symlink() {
-            let ft = entry.file_type();
+        let ft = entry.file_type();
+        if is_link(&ft) {
             links.push(Link {
                 path: entry.path().to_path_buf(),
                 target: std::fs::read_link(entry.path()).ok(),
@@ -292,6 +300,39 @@ mod tests {
         {
             std::os::unix::fs::symlink(target, link).is_ok()
         }
+    }
+
+    // A cloud-files placeholder can't be created without a sync provider, so this covers the
+    // definition from the link side: junctions and dir symlinks are links, plain dirs aren't.
+    // Anything else (placeholders included) falls through to `is_symlink() == false`.
+    #[test]
+    fn is_link_covers_junctions_and_symlinks_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = canonicalize(tmp.path()).unwrap();
+        let target = dir.join("target");
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(tree.join("plain")).unwrap();
+        assert!(make_dir_link(&target, &tree.join("junction")));
+        #[cfg(windows)]
+        let symlink = std::os::windows::fs::symlink_dir(&target, tree.join("symlink")).is_ok();
+        #[cfg(unix)]
+        let symlink = std::os::unix::fs::symlink(&target, tree.join("symlink")).is_ok();
+
+        let mut seen = Vec::new();
+        for entry in std::fs::read_dir(&tree).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let link = is_link(&entry.file_type().unwrap());
+            assert_eq!(link, name != "plain", "{name}");
+            seen.push(name);
+        }
+        seen.sort();
+        let mut expected = vec!["junction", "plain"];
+        if symlink {
+            expected.push("symlink");
+        }
+        assert_eq!(seen, expected);
     }
 
     #[test]

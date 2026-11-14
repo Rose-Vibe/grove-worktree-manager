@@ -238,6 +238,11 @@ impl<'a> HookRunner<'a> {
         }
     }
 
+    /// Whether [`HookRunner::run_before`] or [`HookRunner::run_after`] would run anything.
+    pub fn will_run(&self, event: HookEvent) -> bool {
+        self.enabled && !self.settings.list(event).is_empty()
+    }
+
     /// Runs before-hooks in order, stopping at the first failure, which is returned as
     /// [`GroveError::HooksFailed`].
     pub fn run_before(&self, event: HookEvent, cwd: &Path, env: &HookEnv) -> anyhow::Result<()> {
