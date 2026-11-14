@@ -20,9 +20,14 @@ fn parents(table: &HashMap<u32, ProcInfo>) -> HashMap<u32, u32> {
     table.iter().map(|(pid, p)| (*pid, p.parent)).collect()
 }
 
-/// The pids of this process's parent, grandparent, and so on, nearest first.
+/// The pids of this process's parent, grandparent, and so on, nearest first. Stops at a parent
+/// pid that was reused (see [`walk_started`]).
 pub fn ancestors() -> Vec<u32> {
-    walk_ancestors(std::process::id(), &parents(&imp::process_table()))
+    walk_started(
+        std::process::id(),
+        &parents(&imp::process_table()),
+        imp::start_time,
+    )
 }
 
 /// The nearest ancestor whose executable name starts with `prefix` (case-insensitive), else the
@@ -30,10 +35,33 @@ pub fn ancestors() -> Vec<u32> {
 pub fn ancestor_named(prefix: &str) -> Option<u32> {
     let table = imp::process_table();
     pick_ancestor(
-        &walk_ancestors(std::process::id(), &parents(&table)),
+        &walk_started(std::process::id(), &parents(&table), imp::start_time),
         &table,
         prefix,
     )
+}
+
+/// [`walk_ancestors`], but stops at a parent that started after its child: the real parent has
+/// exited and its pid now belongs to an unrelated process. When the child's start time is
+/// unknown nothing is checked; when only the parent's is unknown the walk stops.
+pub fn walk_started(
+    start: u32,
+    parents: &HashMap<u32, u32>,
+    started: impl Fn(u32) -> Option<u64>,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut child_start = started(start);
+    for parent in walk_ancestors(start, parents) {
+        let parent_start = started(parent);
+        if let Some(c) = child_start
+            && parent_start.is_none_or(|p| p > c)
+        {
+            break;
+        }
+        out.push(parent);
+        child_start = parent_start;
+    }
+    out
 }
 
 pub fn pick_ancestor(chain: &[u32], table: &HashMap<u32, ProcInfo>, prefix: &str) -> Option<u32> {
@@ -71,14 +99,15 @@ mod imp {
     use super::ProcInfo;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+        CloseHandle, ERROR_ACCESS_DENIED, FILETIME, GetLastError, INVALID_HANDLE_VALUE,
+        STILL_ACTIVE,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     pub fn is_alive(pid: u32) -> bool {
@@ -94,6 +123,24 @@ mod imp {
             CloseHandle(handle);
             // A process that exited with code 259 reads as alive; acceptable.
             ok == 0 || code == STILL_ACTIVE as u32
+        }
+    }
+
+    /// Creation time as a FILETIME (100 ns ticks since 1601).
+    pub fn start_time(pid: u32) -> Option<u64> {
+        // SAFETY: plain Win32 calls; the handle is closed before returning.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut times: [FILETIME; 4] = std::mem::zeroed();
+            let [created, exited, kernel, user] = &mut times;
+            let ok = GetProcessTimes(handle, created, exited, kernel, user);
+            CloseHandle(handle);
+            (ok != 0).then(|| {
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
+            })
         }
     }
 
@@ -146,6 +193,15 @@ mod imp {
         // SAFETY: signal 0 only checks for existence and permission.
         let rc = unsafe { libc::kill(pid, 0) };
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    /// Start time in clock ticks since boot, from `/proc/<pid>/stat` (Linux). `None` elsewhere
+    /// (macOS has no `/proc`), which disables the reused-pid check.
+    pub fn start_time(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The command name is parenthesized and may contain spaces; field 22 is the start time.
+        let rest = &stat[stat.rfind(')')? + 1..];
+        rest.split_whitespace().nth(19)?.parse().ok()
     }
 
     pub fn process_table() -> HashMap<u32, ProcInfo> {
@@ -211,6 +267,29 @@ mod tests {
         assert_eq!(pick_ancestor(&[3, 1], &table, "claude"), Some(3));
         assert_eq!(pick_ancestor(&[], &table, "claude"), None);
         assert!(imp::process_table().contains_key(&std::process::id()));
+    }
+
+    #[test]
+    fn walk_stops_at_a_reused_parent_pid() {
+        let parents = HashMap::from([(10, 9), (9, 8), (8, 7)]);
+        let times = HashMap::from([(10, 500), (9, 400), (8, 900), (7, 100)]);
+        // 8 started after its child 9, so it isn't 9's real parent.
+        assert_eq!(
+            walk_started(10, &parents, |p| times.get(&p).copied()),
+            vec![9]
+        );
+        // An unknown parent time stops the walk; an unknown child time checks nothing.
+        let partial = HashMap::from([(10, 500)]);
+        assert_eq!(
+            walk_started(10, &parents, |p| partial.get(&p).copied()),
+            Vec::<u32>::new()
+        );
+        assert_eq!(walk_started(10, &parents, |_| None), vec![9, 8, 7]);
+        if cfg!(any(windows, target_os = "linux")) {
+            let me = imp::start_time(std::process::id()).unwrap();
+            let parent = imp::start_time(ancestors()[0]).unwrap();
+            assert!(parent <= me);
+        }
     }
 
     #[test]

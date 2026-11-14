@@ -19,6 +19,7 @@ use crate::merged::{Depth, Merged};
 use crate::paths::{self, Link};
 use crate::pid;
 use crate::plan::{Disposition, PlanAction};
+use crate::slot::SlotLock;
 use crate::ui;
 use crate::wip::{self, WipResult};
 use crate::worktree::{self, LoadOptions, RepoState, Worktree};
@@ -118,6 +119,8 @@ pub struct Assessment {
     pub missing: bool,
     /// Its `.git` link is unusable even after `git worktree repair`.
     pub broken: bool,
+    /// Its `.git` file is gone; only the removal of an explicit `wt rm` target repairs it.
+    pub needs_repair: bool,
     pub lock: Option<LockReport>,
     pub merged: Option<Merged>,
     #[serde(skip)]
@@ -135,6 +138,7 @@ impl Assessment {
             keep_head: false,
             missing: false,
             broken: false,
+            needs_repair: false,
             lock: None,
             merged: None,
             blocked: false,
@@ -170,6 +174,9 @@ pub struct RemoveOptions {
     /// The branch the worktree was just merged into (`wt merge`). Branch auto-delete checks
     /// against it instead of the branch's recorded base.
     pub merged_into: Option<String>,
+    /// Run `git worktree repair` on the target when its `.git` file is gone (explicit `wt rm`
+    /// only). Never applies to dry runs, which don't call [`remove`].
+    pub repair: bool,
 }
 
 impl RemoveOptions {
@@ -181,6 +188,7 @@ impl RemoveOptions {
             stale_pids: Vec::new(),
             min_age: Duration::ZERO,
             merged_into: None,
+            repair: false,
         }
     }
 
@@ -212,12 +220,30 @@ fn on_no_branch(git: &Git, oid: &str) -> Result<bool> {
     Ok(out.is_empty())
 }
 
+/// A registered worktree whose dir exists without a `.git` of its own: `git worktree repair`
+/// would write one, binding whatever is in the dir now.
+fn needs_repair(wt: &Worktree) -> bool {
+    wt.prunable.is_some() && wt.exists() && wt.path.join(".git").symlink_metadata().is_err()
+}
+
 /// Classifies `wt` against every row of the disposition table.
 pub fn classify(
     repo: &Repo,
     wt: &Worktree,
     opts: &RemoveOptions,
     now: SystemTime,
+) -> Result<Assessment> {
+    classify_with(repo, wt, opts, now, false)
+}
+
+/// `repair_tried`: `git worktree repair` already ran on `wt`, so a missing `.git` file makes it
+/// broken rather than in need of repair.
+fn classify_with(
+    repo: &Repo,
+    wt: &Worktree,
+    opts: &RemoveOptions,
+    now: SystemTime,
+    repair_tried: bool,
 ) -> Result<Assessment> {
     let git = repo.git();
     let mut a = Assessment::new();
@@ -259,6 +285,13 @@ pub fn classify(
     if !wt.exists() {
         a.missing = true;
         a.note("dir is missing; unregistering it");
+    } else if needs_repair(wt) && !repair_tried {
+        a.needs_repair = true;
+        a.block(format!(
+            "needs repair: its .git file is gone ({}); only `grove wt rm {}` runs `git worktree repair` and re-checks it",
+            wt.prunable.as_deref().unwrap_or_default(),
+            wt.name
+        ));
     } else if wt.prunable.is_some() || wt.status_error.is_some() {
         a.broken = true;
         let why = wt
@@ -266,13 +299,16 @@ pub fn classify(
             .clone()
             .or_else(|| wt.prunable.clone())
             .unwrap_or_default();
+        let after = if repair_tried {
+            " even after `git worktree repair`"
+        } else {
+            ""
+        };
         if !prune && d == Disposition::Force {
-            a.note(format!(
-                "broken even after `git worktree repair` ({why}); deleting it"
-            ));
+            a.note(format!("broken{after} ({why}); deleting it"));
         } else {
             a.block(format!(
-                "broken even after `git worktree repair` ({why}); only `grove wt rm --force {}` deletes it",
+                "broken{after} ({why}); only `grove wt rm --force {}` deletes it",
                 wt.name
             ));
         }
@@ -300,6 +336,16 @@ pub fn classify(
                     ));
                 }
                 Disposition::Force => a.note(format!("discarding {dirty} uncommitted change(s)")),
+            }
+        }
+        let subs = worktree::initialized_submodules(&wt.path, wt.git_dir.as_deref())?;
+        if !subs.is_empty() {
+            let list = subs.join(", ");
+            match d {
+                Disposition::Force => a.note(format!("discarding initialized submodule(s) {list}")),
+                _ => a.block(format!(
+                    "has initialized submodule(s) {list}, whose commits and changes grove doesn't check; pass --force to delete them"
+                )),
             }
         }
         if d != Disposition::Force {
@@ -378,29 +424,6 @@ pub fn plan_action(wt: &Worktree, a: &Assessment, disposition: Disposition) -> P
     }
 }
 
-/// Loads `repo`, first running `git worktree repair` on worktrees whose dir exists but whose
-/// `.git` file is gone (it restores the file from the admin dir). Repair exits 1 even when it
-/// works, so its result is judged by the reload.
-pub fn load_repaired(repo: &Repo, opts: &LoadOptions) -> Result<RepoState> {
-    let state = RepoState::load(repo, opts)?;
-    let broken: Vec<&Worktree> = state
-        .worktrees
-        .iter()
-        .filter(|w| w.prunable.is_some() && w.exists())
-        .filter(|w| opts.only.as_deref().is_none_or(|p| paths::eq(p, &w.path)))
-        .collect();
-    if broken.is_empty() {
-        return Ok(state);
-    }
-    let git = repo.git();
-    for wt in broken {
-        ui::info(format!("repairing {}", wt.path.display()));
-        let out = git.output(["worktree", "repair", &paths::to_git_string(&wt.path)])?;
-        ui::debug(String::from_utf8_lossy(&out.stderr));
-    }
-    RepoState::load(repo, opts)
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Removed {
     pub name: String,
@@ -425,22 +448,21 @@ pub enum Outcome {
         path: PathBuf,
         assessment: Assessment,
     },
-    /// The target no longer matches the confirmed plan (or couldn't be claimed); nothing was
-    /// changed.
+    /// The target no longer matches the confirmed plan, couldn't be claimed, or changed during
+    /// the before hooks. Nothing was removed (a WIP commit may have been made).
     Changed {
         path: PathBuf,
         why: String,
     },
 }
 
-/// Classifies one worktree as it is now, without claiming or removing it. Repairs it first if
-/// its `.git` file is gone.
+/// Classifies one worktree as it is now, without claiming, repairing or removing it.
 pub fn assess(
     repo: &Repo,
     path: &Path,
     opts: &RemoveOptions,
 ) -> Result<Option<(Worktree, Assessment)>> {
-    let state = load_repaired(repo, &opts.load_options(Some(path)))?;
+    let state = RepoState::load(repo, &opts.load_options(Some(path)))?;
     let Some(wt) = state.by_path(path) else {
         return Ok(None);
     };
@@ -452,6 +474,10 @@ pub fn assess(
 /// over a stale lock), re-classifies it, and removes it only if the verdict is "remove" and,
 /// when `expected` is given (a confirmed plan), the plan entry is unchanged.
 ///
+/// The claim and classification run under the repo's `grove.lock`, so two grove processes
+/// can't both take over the same stale lock. With `opts.repair`, a target whose `.git` file is
+/// gone is repaired first.
+///
 /// Changes the process cwd to the repo dir if it is inside the worktree.
 pub fn remove(
     repo: &Repo,
@@ -461,12 +487,26 @@ pub fn remove(
 ) -> Result<Outcome> {
     let git = repo.git();
     let path_arg = paths::to_git_string(path);
+    let common = git.rev_parse_path("--git-common-dir")?;
+    let guard = SlotLock::acquire(&common)?;
     let light = LoadOptions {
         stale_pids: opts.stale_pids.clone(),
         only: Some(path.to_path_buf()),
         ..Default::default()
     };
-    let state = load_repaired(repo, &light)?;
+    let mut state = RepoState::load(repo, &light)?;
+    let mut repair_tried = false;
+    if opts.repair
+        && let Some(wt) = state.by_path(path)
+        && needs_repair(wt)
+    {
+        ui::info(format!("repairing {}", wt.path.display()));
+        // Exits 1 even when it works; the reload shows whether it did.
+        let out = git.output(["worktree", "repair", &path_arg])?;
+        ui::debug(String::from_utf8_lossy(&out.stderr));
+        repair_tried = true;
+        state = RepoState::load(repo, &light)?;
+    }
     let Some(before) = state.by_path(path) else {
         if expected.is_some() {
             return Ok(Outcome::Changed {
@@ -488,6 +528,13 @@ pub fn remove(
 
     let pre_lock = before.lock.clone();
     let claim_reason = lock::reason_for(std::process::id(), "removing");
+    let lock_file = before.git_dir.as_ref().map(|d| d.join("locked"));
+    let holds_claim = || {
+        lock_file
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .is_some_and(|r| r.trim_end() == claim_reason)
+    };
     let run = |args: &[&str]| -> Result<(), String> {
         match git.output(args) {
             Ok(o) if o.success() => Ok(()),
@@ -499,7 +546,12 @@ pub fn remove(
         if unlock_first {
             run(&["worktree", "unlock", &path_arg])?;
         }
-        run(&["worktree", "lock", "--reason", &claim_reason, &path_arg])
+        run(&["worktree", "lock", "--reason", &claim_reason, &path_arg])?;
+        if holds_claim() {
+            Ok(())
+        } else {
+            Err("its lock reason isn't grove's after locking; another process holds it".into())
+        }
     };
     let claim_result = match pre_lock.as_ref().map(|l| l.kind) {
         None => claim(false),
@@ -508,7 +560,7 @@ pub fn remove(
     };
     let claimed = claim_result.is_ok();
     let release = || {
-        if claimed {
+        if claimed && holds_claim() {
             let _ = git.output(["worktree", "unlock", &path_arg]);
         }
     };
@@ -539,7 +591,7 @@ pub fn remove(
         // The claim decision was made on the first reading, so classify with it too.
         wt.lock = pre_lock;
     }
-    let a = match classify(repo, &wt, opts, SystemTime::now()) {
+    let a = match classify_with(repo, &wt, opts, SystemTime::now(), repair_tried) {
         Ok(a) => a,
         Err(e) => {
             release();
@@ -570,9 +622,18 @@ pub fn remove(
             why: format!("grove could not lock it before removing ({e})"),
         });
     }
+    // Hooks can run for a long time; the worktree lock keeps others out from here on.
+    drop(guard);
 
     match execute(repo, &state, &wt, &a, opts) {
-        Ok(r) => Ok(Outcome::Removed(Box::new(r))),
+        Ok(Executed::Removed(r)) => Ok(Outcome::Removed(r)),
+        Ok(Executed::Changed(why)) => {
+            release();
+            Ok(Outcome::Changed {
+                path: path.to_path_buf(),
+                why,
+            })
+        }
         Err(e) => {
             if is_registered(&git, path) {
                 release();
@@ -612,13 +673,19 @@ fn leave_dir(dir: &Path, to: &Path) {
     }
 }
 
+enum Executed {
+    Removed(Box<Removed>),
+    /// The status fingerprint changed after classification; nothing was removed.
+    Changed(String),
+}
+
 fn execute(
     repo: &Repo,
     state: &RepoState,
     wt: &Worktree,
     a: &Assessment,
     opts: &RemoveOptions,
-) -> Result<Removed> {
+) -> Result<Executed> {
     let settings = repo.settings();
     let git = repo.git();
     let runner = HookRunner::new(&settings.hooks, opts.no_hooks);
@@ -633,9 +700,18 @@ fn execute(
 
     leave_dir(&wt.path, &repo.dir);
 
+    let recheck = opts.disposition != Disposition::Force && wt.exists() && !a.broken;
+    let mut baseline = wt.status_fingerprint().map(String::from);
     let wip_branch = settings.wip_branch_for(&wt.wip_key());
     let label = wt.wip_key();
-    let wip = if a.wip {
+    // Under --wip a clean worktree is saved too, in case a before hook changed it.
+    let save = a.wip || (opts.disposition == Disposition::Wip && recheck);
+    let wip = if save {
+        // Read before staging: a change that lands after this read but before `add -A` then
+        // aborts the removal instead of being missed by both.
+        if recheck {
+            baseline = Some(worktree::read_status(&wt.path)?.fingerprint);
+        }
         wip::save(
             &wt.path,
             wt.head.as_deref(),
@@ -661,6 +737,22 @@ fn execute(
         ));
     }
     env.wip_branch = wip.as_ref().map(|w| w.branch.clone());
+
+    if recheck {
+        let now = worktree::read_status(&wt.path)?.fingerprint;
+        if Some(&now) != baseline.as_ref() {
+            let saved = wip.as_ref().map_or(String::new(), |w| {
+                format!(
+                    "; {} ({}) has the state before the change",
+                    w.branch,
+                    short(&w.commit)
+                )
+            });
+            return Ok(Executed::Changed(format!(
+                "its uncommitted changes changed after it was checked (e.g. by a before-worktree-remove hook){saved}"
+            )));
+        }
+    }
 
     let unlinked = if wt.exists() {
         paths::unlink_all(&wt.path)
@@ -740,7 +832,7 @@ fn execute(
         }
     };
     let hook_failures = runner.run_after(HookEvent::AfterWorktreeRemove, &repo.dir, &env);
-    Ok(Removed {
+    Ok(Executed::Removed(Box::new(Removed {
         name: wt.name.clone(),
         path: wt.path.clone(),
         branch: wt.branch.clone(),
@@ -751,7 +843,7 @@ fn execute(
         leftover_dir,
         reasons: a.reasons.clone(),
         hook_failures,
-    })
+    })))
 }
 
 /// Deletes a worktree git can't remove: only its own admin dir (never a repo-wide

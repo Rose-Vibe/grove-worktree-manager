@@ -15,6 +15,7 @@ use crate::hooks::{self, HookFailure};
 use crate::plan::{self, Disposition, Gate, Plan, PlanAction};
 use crate::remove::{self, LockReport, Outcome, RemoveOptions, Removed, Scope, Verdict};
 use crate::ui;
+use crate::worktree::RepoState;
 
 #[derive(Debug, Clone, Serialize)]
 struct Target {
@@ -114,6 +115,7 @@ fn options(disposition: Disposition, no_hooks: bool, min_age: Duration) -> Remov
         stale_pids: Vec::new(),
         min_age,
         merged_into: None,
+        repair: false,
     }
 }
 
@@ -122,7 +124,7 @@ fn plan_targets(repos: &[PruneRepo], errors: &mut Vec<RepoError>) -> Vec<Target>
     let mut targets = Vec::new();
     for (i, pr) in repos.iter().enumerate() {
         let result = (|| -> Result<Vec<Target>> {
-            let state = remove::load_repaired(&pr.repo, &pr.opts.load_options(None))?;
+            let state = RepoState::load(&pr.repo, &pr.opts.load_options(None))?;
             let mut out = Vec::new();
             for wt in state.worktrees.iter().filter(|w| !w.is_main && !w.foreign) {
                 let a = remove::classify(&pr.repo, wt, &pr.opts, now)?;

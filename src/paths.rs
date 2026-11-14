@@ -1,7 +1,7 @@
 //! Path normalization and comparison, plus link (junction/symlink) detection and removal.
 
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use anyhow::{Context, Result};
 
@@ -49,13 +49,22 @@ pub fn to_git_string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// A component for comparison. Verbatim prefixes (`\\?\C:`, `\\?\UNC\s\sh`), which `dunce`
+/// keeps on paths too long to simplify, key the same as their plain forms.
 fn component_key(c: &Component<'_>) -> String {
-    let s = c.as_os_str().to_string_lossy();
-    if cfg!(windows) {
-        s.to_lowercase()
-    } else {
-        s.into_owned()
-    }
+    let s = match c {
+        Component::Prefix(p) => match p.kind() {
+            Prefix::VerbatimDisk(d) | Prefix::Disk(d) => format!("{}:", char::from(d)),
+            Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => format!(
+                r"\\{}\{}",
+                server.to_string_lossy(),
+                share.to_string_lossy()
+            ),
+            _ => c.as_os_str().to_string_lossy().into_owned(),
+        },
+        _ => c.as_os_str().to_string_lossy().into_owned(),
+    };
+    if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
 /// Path equality after normalization; case-insensitive on Windows.
@@ -208,6 +217,35 @@ mod tests {
             assert_eq!(normalize(Path::new("/a/b/")), PathBuf::from("/a/b"));
             assert!(!eq(Path::new("/A/b"), Path::new("/a/b")));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_prefixes_compare_like_plain_ones() {
+        // Long enough that `dunce` keeps the `\\?\` prefix.
+        let long = "d".repeat(150);
+        let plain = PathBuf::from(format!(r"C:\{long}\{long}\x"));
+        let verbatim = PathBuf::from(format!(r"\\?\c:\{long}\{long}\x"));
+        assert!(normalize(&verbatim).to_string_lossy().starts_with(r"\\?\"));
+        assert!(eq(&plain, &verbatim));
+        assert!(starts_with(&verbatim, Path::new(r"C:\")));
+        assert!(starts_with(
+            &plain,
+            &PathBuf::from(format!(r"\\?\C:\{long}"))
+        ));
+        assert_eq!(
+            strip_prefix(&verbatim, &PathBuf::from(format!(r"C:\{long}"))).unwrap(),
+            PathBuf::from(&long).join("x")
+        );
+        assert!(!eq(
+            &plain,
+            &PathBuf::from(format!(r"\\?\D:\{long}\{long}\x"))
+        ));
+
+        let unc = PathBuf::from(format!(r"\\server\share\{long}\{long}"));
+        let verbatim_unc = PathBuf::from(format!(r"\\?\UNC\Server\share\{long}\{long}"));
+        assert!(eq(&unc, &verbatim_unc));
+        assert!(starts_with(&verbatim_unc, Path::new(r"\\server\share")));
     }
 
     #[test]

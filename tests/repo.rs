@@ -681,7 +681,6 @@ fn remove_lock_blocks_even_force() {
 }
 
 #[test]
-#[ignore = "fixed in the next commit"]
 fn remove_reports_nested_worktrees_and_ignored_files() {
     let env = TestEnv::new();
     let root = env.root("r", "");
@@ -723,7 +722,6 @@ fn remove_reports_nested_worktrees_and_ignored_files() {
 }
 
 #[test]
-#[ignore = "fixed in the next commit"]
 fn remove_blocks_initialized_submodules_until_forced() {
     let env = TestEnv::new();
     let root = env.root("r", "");

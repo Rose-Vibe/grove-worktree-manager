@@ -733,8 +733,16 @@ struct RemovePlan {
     /// Repo-dir content that isn't a checkout or `grove.repo.toml`.
     extra: Vec<PathBuf>,
     locks: Vec<LockReport>,
+    /// Informational: ignored files are deleted with the repo.
+    ignored: Vec<IgnoredCount>,
     #[serde(skip)]
     action: PlanAction,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct IgnoredCount {
+    checkout: PathBuf,
+    count: usize,
 }
 
 /// Collects entries under `dir` that are neither in `allowed` nor an ancestor of something in it.
@@ -768,6 +776,7 @@ fn assess_removal(repo: &Repo, force: bool) -> Result<RemovePlan> {
     let mut lock_blocks = Vec::new();
     let mut notes = Vec::new();
     let mut locks = Vec::new();
+    let mut ignored = Vec::new();
     let mut fingerprint = String::new();
 
     for wt in &state.worktrees {
@@ -815,6 +824,25 @@ fn assess_removal(repo: &Repo, force: bool) -> Result<RemovePlan> {
             && s.dirty > 0
         {
             blocks.push(format!("{p} has {} uncommitted change(s)", s.dirty));
+        }
+        for n in &wt.nested {
+            notes.push(format!(
+                "{p} contains registered worktree {}; both are removed",
+                n.display()
+            ));
+        }
+        if wt.status.is_some() {
+            let subs = worktree::initialized_submodules(&wt.path, wt.git_dir.as_deref())?;
+            if !subs.is_empty() {
+                blocks.push(format!(
+                    "{p} has initialized submodule(s) {}, whose commits and changes grove doesn't check",
+                    subs.join(", ")
+                ));
+            }
+            ignored.push(IgnoredCount {
+                checkout: wt.path.clone(),
+                count: count_ignored(&wt.path)?,
+            });
         }
     }
 
@@ -881,8 +909,24 @@ fn assess_removal(repo: &Repo, force: bool) -> Result<RemovePlan> {
         notes,
         extra,
         locks,
+        ignored,
         action,
     })
+}
+
+/// Entries `git status --ignored=matching` reports; an ignored dir counts once.
+fn count_ignored(checkout: &Path) -> Result<usize> {
+    let raw = Git::new(checkout).read_only().run([
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--ignored=matching",
+        "--untracked-files=normal",
+    ])?;
+    Ok(raw
+        .split(|b| *b == 0)
+        .filter(|f| f.starts_with(b"! "))
+        .count())
 }
 
 fn print_remove_plan(p: &RemovePlan, token: &str, force: bool) {
@@ -900,6 +944,13 @@ fn print_remove_plan(p: &RemovePlan, token: &str, force: bool) {
     }
     for n in &p.notes {
         ui::info(format!("  {n}"));
+    }
+    for i in p.ignored.iter().filter(|i| i.count > 0) {
+        ui::info(format!(
+            "  {}: {} ignored item(s), deleted with it",
+            i.checkout.display(),
+            i.count
+        ));
     }
     if !p.extra.is_empty() {
         ui::info("  extra content:");

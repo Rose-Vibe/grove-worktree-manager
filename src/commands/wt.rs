@@ -270,7 +270,10 @@ pub fn rm(
     let repo = selected_repo(ctx)?;
     let state = RepoState::load(repo, &LoadOptions::default())?;
     let wt = target(ctx, repo, &state, arg)?;
-    let opts = RemoveOptions::single(disposition, no_hooks);
+    let opts = RemoveOptions {
+        repair: true,
+        ..RemoveOptions::single(disposition, no_hooks)
+    };
 
     if dry_run {
         let (wt, a) = remove::assess(repo, &wt.path, &opts)?

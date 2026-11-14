@@ -1015,7 +1015,6 @@ fn wip_refuses_to_record_changed_gitlinks() {
 }
 
 #[test]
-#[ignore = "fixed in the next commit"]
 fn initialized_submodules_block_until_forced() {
     let env = TestEnv::new();
     let repo = env.repo(&env.dir, "alpha");
@@ -1075,7 +1074,6 @@ fn tag_named_like_a_branch_does_not_make_it_merged() {
 }
 
 #[test]
-#[ignore = "fixed in the next commit"]
 fn dry_runs_and_plans_never_repair() {
     let env = TestEnv::new();
     let repo = env.repo(&env.dir, "alpha");
@@ -1105,7 +1103,6 @@ fn dry_runs_and_plans_never_repair() {
 }
 
 #[test]
-#[ignore = "fixed in the next commit"]
 fn removal_aborts_when_before_hooks_change_the_worktree() {
     let env = TestEnv::new();
     let repo = env.repo_with_config(
@@ -1143,7 +1140,6 @@ fn removal_aborts_when_before_hooks_change_the_worktree() {
 }
 
 #[test]
-#[ignore = "fixed in the next commit"]
 fn concurrent_removals_of_a_stale_locked_worktree() {
     for _ in 0..3 {
         let env = TestEnv::new();
