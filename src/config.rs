@@ -598,7 +598,7 @@ impl Settings {
     }
 }
 
-/// Flattens settings into `(dotted key, JSON value)` pairs in declaration order.
+/// Flattens settings into `(dotted key, JSON value)` pairs, sorted by key.
 pub fn flatten(settings: &Settings) -> Vec<(String, serde_json::Value)> {
     fn walk(prefix: &str, v: serde_json::Value, out: &mut Vec<(String, serde_json::Value)>) {
         match v {
