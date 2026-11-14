@@ -239,7 +239,7 @@ fn validate_dir_name(name: &str) -> Result<()> {
     }
 }
 
-fn validate_relative_dir(dir: &str, allow_dot: bool) -> Result<()> {
+pub fn validate_relative_dir(dir: &str, allow_dot: bool) -> Result<()> {
     let p = Path::new(dir);
     if dir.is_empty() || p.is_absolute() || p.has_root() {
         bail!("`{dir}` must be a relative path");

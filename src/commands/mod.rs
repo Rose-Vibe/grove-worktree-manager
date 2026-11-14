@@ -2,6 +2,7 @@ mod config;
 mod ls;
 mod path;
 mod prune;
+mod repo;
 mod slot;
 mod wt;
 
@@ -114,15 +115,42 @@ pub fn run(cli: &Cli) -> Result<()> {
             confirm,
             *no_hooks,
         ),
-        Command::Repo(cmd) => not_yet(match cmd {
-            RepoCommand::Init { .. } => "repo init",
-            RepoCommand::InitRoot { .. } => "repo init-root",
-            RepoCommand::Clone { .. } => "repo clone",
-            RepoCommand::Create { .. } => "repo create",
-            RepoCommand::Rename { .. } => "repo rename",
-            RepoCommand::Remove { .. } => "repo remove",
-            RepoCommand::Prune { .. } => unreachable!(),
-        }),
+        Command::Repo(cmd) => {
+            let ctx = Context::discover(g)?;
+            match cmd {
+                RepoCommand::Init { path, all } => repo::init(&ctx, g, path.as_deref(), *all),
+                RepoCommand::InitRoot { path, repos } => {
+                    repo::init_root(&ctx, g, path.as_deref(), repos.as_deref())
+                }
+                RepoCommand::Clone { remote, name } => {
+                    repo::clone(&ctx, g, remote, name.as_deref())
+                }
+                RepoCommand::Create { name } => repo::create(&ctx, g, name),
+                RepoCommand::Rename {
+                    new_name,
+                    match_remote: _,
+                    all,
+                    confirm,
+                    no_hooks,
+                } => repo::rename(
+                    &ctx,
+                    g,
+                    &repo::RenameRequest {
+                        new_name: new_name.as_deref(),
+                        all: *all,
+                        confirm,
+                        no_hooks: *no_hooks,
+                    },
+                ),
+                RepoCommand::Remove {
+                    name,
+                    force,
+                    confirm,
+                    no_hooks,
+                } => repo::remove(&ctx, g, name, *force, confirm, *no_hooks),
+                RepoCommand::Prune { .. } => unreachable!("handled above"),
+            }
+        }
         Command::Hook(cmd) => not_yet(match cmd {
             HookCommand::WorktreeCreate => "hook worktree-create",
             HookCommand::WorktreeRemove => "hook worktree-remove",

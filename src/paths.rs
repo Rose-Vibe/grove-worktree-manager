@@ -90,6 +90,26 @@ pub fn name_eq(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// Windows reports a dir that a process has open, or uses as its cwd, as os error 5, 32 or 33.
+pub fn is_in_use(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// `fs::rename`, retried up to 5 times 100 ms apart while the source is in use, since antivirus
+/// and the search indexer hold dirs briefly.
+pub fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut retries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if is_in_use(&e) && retries < 5 => {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// A junction or symlink found inside a tree.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Link {

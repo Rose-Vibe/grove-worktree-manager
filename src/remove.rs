@@ -63,7 +63,7 @@ pub struct LockReport {
 }
 
 impl LockReport {
-    fn new(repo: &Repo, wt: &Worktree, lock: &LockInfo) -> LockReport {
+    pub fn new(repo: &Repo, wt: &Worktree, lock: &LockInfo) -> LockReport {
         let mut unlock_commands = vec![format!(
             "git -C \"{}\" worktree unlock \"{}\"",
             repo.main.display(),
