@@ -264,7 +264,9 @@ fn classify_with(
                 "locked by running pid {}; unlock it manually",
                 l.pid.unwrap_or_default()
             )),
-            LockKind::NoPid => a.block("locked (no pid in the reason); unlock it manually"),
+            LockKind::NoPid => {
+                a.block("locked (no pid in grove's `grove pid <N>:` form); unlock it manually")
+            }
             LockKind::Stale => a.note(format!(
                 "stale lock (pid {} is not running)",
                 l.pid.unwrap_or_default()

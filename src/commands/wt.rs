@@ -87,6 +87,7 @@ pub fn new(
             branch,
             source: BranchSource::NewBranch(choice.base.clone()),
             no_hooks,
+            keep_lock: None,
         },
     )?;
     report_created(global, created, Some(&choice))
@@ -155,6 +156,7 @@ pub fn checkout(
             branch,
             source,
             no_hooks,
+            keep_lock: None,
         },
     )?;
     report_created(global, created, None)

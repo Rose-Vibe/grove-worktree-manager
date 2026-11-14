@@ -293,7 +293,7 @@ fn live_and_no_pid_locks_block_even_force_with_lock_report() {
     let live = new_wt(&env, &repo, "live");
     let manual = new_wt(&env, &repo, "manual");
     let me = std::process::id();
-    lock_with(&env, &repo, &live, &format!("agent pid {me}"));
+    lock_with(&env, &repo, &live, &format!("grove pid {me}: agent"));
     env.grove(&repo)
         .args(["wt", "lock", "manual"])
         .assert()
@@ -308,7 +308,7 @@ fn live_and_no_pid_locks_block_even_force_with_lock_report() {
     let err = stderr_of(&out);
     let lock_file = env.admin_dir(&live).join("locked");
     assert!(err.contains(&lock_file.display().to_string()), "{err}");
-    assert!(err.contains(&format!("\"agent pid {me}\"")), "{err}");
+    assert!(err.contains(&format!("\"grove pid {me}: agent\"")), "{err}");
     assert!(err.contains(&format!("pid: {me} (alive)")), "{err}");
     assert!(err.contains("worktree unlock"), "{err}");
     assert!(err.contains("grove wt unlock live"), "{err}");
@@ -335,6 +335,21 @@ fn live_and_no_pid_locks_block_even_force_with_lock_report() {
             .trim(),
         "grove: locked"
     );
+}
+
+#[test]
+fn only_groves_reason_format_names_a_pid() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let a = new_wt(&env, &repo, "a");
+    // Mentions a dead pid, but isn't grove's format: never stale.
+    lock_with(&env, &repo, &a, &format!("agent pid {}", dead_pid()));
+    env.grove(&repo)
+        .args(["wt", "rm", "a", "--force"])
+        .assert()
+        .code(4)
+        .stderr(contains("no pid"));
+    assert!(a.exists());
 }
 
 #[test]
@@ -403,7 +418,12 @@ fn rows_combine_and_blocks_win() {
     // Live lock + dirty + --force: the lock still wins, and --json carries the lock report.
     let b = new_wt(&env, &repo, "b");
     env.write(&b.join("new.txt"), "x");
-    lock_with(&env, &repo, &b, &format!("pid {}", std::process::id()));
+    lock_with(
+        &env,
+        &repo,
+        &b,
+        &format!("grove pid {}: x", std::process::id()),
+    );
     let out = env
         .grove(&repo)
         .args(["wt", "rm", "b", "--force", "--json"])

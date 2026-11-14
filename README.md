@@ -104,7 +104,8 @@ Key details:
   4. `git ls-remote --symref` (only if the fetch ran), then `init.defaultBranch`, then `main`, then `master`
   5. the branch of the checkout you ran grove from
 
-  For a branch name, grove prefers `<remote>/<name>` when it exists. With no remote the fetch is
+  For a branch name, grove prefers `<remote>/<name>` when it exists, and warns if the local branch
+  has commits the remote one lacks. With no remote the fetch is
   skipped, and a failed fetch warns and falls back to local refs.
 - **`branch.auto-delete = "created"`** deletes a worktree's branch on removal only if grove
   created it (`git config branch.<b>.grove-created true`), it's merged, and no other worktree has
@@ -190,7 +191,8 @@ grove repo prune                 # wt prune across every repo
 
 `repo rename` runs `git worktree repair` afterwards so worktree links follow the move. Renames
 retry briefly while Windows reports the dir in use, and roll back the inner rename if the outer one
-fails.
+fails. It refuses before any hook runs if the new name is taken next to the repo dir or, when the
+main checkout is renamed too, inside it.
 
 `repo remove` is blocked unless you pass `--force` by any of:
 - uncommitted work
@@ -198,7 +200,11 @@ fails.
 - an in-progress op
 - a blocking lock
 - a worktree registered outside the repo dir
+- initialized submodules in any checkout (their own unpushed work isn't checked)
 - any repo-dir content besides the checkouts and `grove.repo.toml`, which the plan lists
+
+The plan also shows, without blocking, each checkout's count of ignored files (deleted with it) and
+any worktrees nested inside other checkouts.
 
 ## Safety model
 
@@ -212,6 +218,10 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
 |---|---|---|---|
 | uncommitted or untracked changes | block | WIP, remove | discard |
 | in-progress merge/rebase/cherry-pick/revert/am/bisect | block | block | remove |
+| another registered worktree inside it | block | block | block |
+| a nested git repo that isn't a submodule (even if ignored) | block | block | discard |
+| initialized submodules | block | block | discard |
+| WIP would change a gitlink | | block | |
 | **live** lock (reason names a running pid) | block | block | block |
 | stale lock (reason names a pid that exited) | remove | remove | remove |
 | lock without a pid | block | block | block |
@@ -219,7 +229,8 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
 | younger than `prune.min-age` (prune only) | keep | keep | keep |
 | dir missing (prunable) | unregister | unregister | unregister |
 | detached HEAD on no branch | block | pin to `wip/detached-<name>`, remove | `wt rm --force` only; prune keeps |
-| `.git` link broken | `git worktree repair`, then re-check | same | `wt rm --force <name>` deletes it if repair fails |
+| `.git` file gone ("needs repair") | `wt rm <name>` repairs, then re-checks; prune and dry runs keep it | same | same; `wt rm --force <name>` deletes it if repair fails |
+| `.git` link otherwise broken | block | block | `wt rm --force <name>` only |
 | foreign worktree | never pruned | never pruned | never pruned |
 | main checkout | never | never | never |
 
@@ -233,11 +244,22 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
   2. no net changes
   3. clean merge-tree
   4. patch-equivalent (`git cherry`)
+  Branches and bases are compared by full refname, so a tag with a branch's name can't make it
+  look merged.
+- Status always counts untracked files and submodule changes, whatever `status.showUntrackedFiles`
+  or `diff.ignoreSubmodules` say.
+- Repair only happens while actually removing an explicit `wt rm <name>` target whose dir has no
+  `.git` at all. `git worktree repair` binds whatever is in the dir, so dry runs and plans never run
+  it.
 - Junctions and symlinks inside a worktree are unlinked before deletion; their targets are never
   touched.
 - Before removing anything, grove claims the worktree with
-  `git worktree lock --reason "grove pid <pid>: removing"`, then re-checks it. Concurrent removals
+  `git worktree lock --reason "grove pid <pid>: removing"` (under `<git common dir>\grove.lock`,
+  and checking the lock file holds its reason afterwards), then re-checks it. Concurrent removals
   and agents therefore can't race it.
+- Right before `git worktree remove`, after the before-worktree-remove hooks and any WIP commit,
+  grove re-reads the status. If it changed since the check (or since the WIP commit), nothing is
+  removed and the command exits 1. `--force` skips this.
 
 ### Confirmation
 
@@ -277,7 +299,9 @@ Whenever a lock blocks or keeps a worktree, grove prints (and `--json` carries):
 - the exact unlock command (`git -C <main> worktree unlock <path>`, and `grove wt unlock <name>`
   for non-foreign worktrees)
 
-A pid is parsed from `pid <N>`, `pid:N` or `pid=N` anywhere in the reason.
+A pid is read only from reasons in grove's own format, `grove pid <N>: <what>` (what
+`grove wt lock --pid N` writes). Any other reason, even one mentioning a pid, counts as a lock
+without a pid.
 
 ## Hooks
 
@@ -372,15 +396,16 @@ discovers from `cwd`:
 
 Its stdout is only the worktree's canonical path; everything else goes to stderr.
 
-Claude Code doesn't lock worktrees a hook creates. So grove locks each one with the reason
-`grove pid <P>: claude worktree <session_id>`, where P is the Claude Code process. `prune` then
+Claude Code doesn't lock worktrees a hook creates. So grove creates each one locked with the
+reason `grove pid <P>: claude worktree <session_id>`, where P is the Claude Code process. `prune` then
 leaves a live agent's worktree alone, and cleans it up once that session has exited and the
 worktree is merged.
 
 **`grove hook worktree-remove`** reads `worktree_path` and removes the worktree with `--wip`, since
 Claude has already asked you before calling it, and a WIP commit loses nothing.
 - A lock held by any process in grove's ancestor chain (i.e. the Claude session asking) counts as
-  stale. This exception applies in hook mode only.
+  stale. This exception applies in hook mode only. The walk up the chain stops at a parent that
+  started after its child, i.e. a pid reused after the real parent exited (Windows and Linux).
 - It exits 0 once the worktree is gone, and 4 if something blocks it, e.g. another live agent's
   lock.
 - On Windows, Claude runs the hook from inside the worktree, so that dir can't be deleted until

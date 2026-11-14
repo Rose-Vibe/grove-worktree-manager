@@ -21,7 +21,7 @@ pub enum LockKind {
     Live,
     /// The reason names a pid that has exited (or one the caller treats as stale).
     Stale,
-    /// No pid in the reason; only an explicit unlock releases it.
+    /// The reason isn't in `grove pid <N>:` form; only an explicit unlock releases it.
     NoPid,
 }
 
@@ -63,31 +63,14 @@ impl LockInfo {
     }
 }
 
-/// Finds `pid <N>` (also `pid:N`, `pid=N`, any case) as a standalone word in a lock reason.
+/// The pid of a reason in grove's own format (`grove pid <N>: ...`). Any other reason names no
+/// pid, even one that mentions a pid, so it never goes stale.
 pub fn parse_pid(reason: &str) -> Option<u32> {
-    let lower = reason.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut start = 0;
-    while let Some(off) = lower[start..].find("pid") {
-        let at = start + off;
-        start = at + 3;
-        if at > 0 && bytes[at - 1].is_ascii_alphanumeric() {
-            continue;
-        }
-        let rest = &lower[at + 3..];
-        let rest = rest.strip_prefix([':', '=']).unwrap_or(rest);
-        let rest = rest.trim_start_matches(' ');
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty()
-            || rest[digits.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
-        {
-            continue;
-        }
-        if let Ok(pid) = digits.parse() {
-            return Some(pid);
-        }
+    let (digits, _) = reason.strip_prefix("grove pid ")?.split_once(':')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    None
+    digits.parse().ok()
 }
 
 #[cfg(test)]
@@ -97,15 +80,18 @@ mod tests {
     #[test]
     fn parses_pids() {
         assert_eq!(parse_pid("grove pid 1234: creating"), Some(1234));
-        assert_eq!(parse_pid("claude agent (PID 42)"), Some(42));
-        assert_eq!(parse_pid("pid:7"), Some(7));
-        assert_eq!(parse_pid("pid=8 x"), Some(8));
+        assert_eq!(parse_pid("grove pid 7:"), Some(7));
+        assert_eq!(parse_pid(&reason_for(99, "removing")), Some(99));
+        // Manual reasons that merely mention a pid name none.
+        assert_eq!(parse_pid("claude agent (PID 42)"), None);
+        assert_eq!(parse_pid("pid 12"), None);
+        assert_eq!(parse_pid("pid:7"), None);
+        assert_eq!(parse_pid("agent grove pid 5: x"), None);
+        assert_eq!(parse_pid("grove pid 5"), None);
+        assert_eq!(parse_pid("grove pid 12abc: x"), None);
+        assert_eq!(parse_pid("grove pid : x"), None);
         assert_eq!(parse_pid("grove: locked"), None);
         assert_eq!(parse_pid(""), None);
-        assert_eq!(parse_pid("rapid 12"), None);
-        assert_eq!(parse_pid("pid 12abc"), None);
-        assert_eq!(parse_pid("pid x pid 5"), Some(5));
-        assert_eq!(parse_pid(&reason_for(99, "removing")), Some(99));
         assert_eq!(parse_pid(MANUAL_REASON), None);
     }
 
@@ -120,7 +106,11 @@ mod tests {
             LockInfo::classify(&reason_for(me, "x"), None, &[me]).kind,
             LockKind::Stale
         );
-        assert_eq!(LockInfo::classify("pid 0", None, &[]).kind, LockKind::Stale);
+        assert_eq!(
+            LockInfo::classify(&reason_for(0, "x"), None, &[]).kind,
+            LockKind::Stale
+        );
+        assert_eq!(LockInfo::classify("pid 0", None, &[]).kind, LockKind::NoPid);
         assert_eq!(LockInfo::classify("", None, &[]).kind, LockKind::NoPid);
         assert_eq!(LockInfo::classify("", None, &[]).flag(), "locked");
     }

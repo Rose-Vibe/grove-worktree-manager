@@ -215,7 +215,7 @@ fn remove_is_blocked_by_an_unrelated_live_lock() {
             "worktree",
             "lock",
             "--reason",
-            &format!("pid {}", holder.id()),
+            &format!("grove pid {}: holder", holder.id()),
             path.to_str().unwrap(),
         ],
     );

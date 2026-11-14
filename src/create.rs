@@ -35,6 +35,9 @@ pub struct CreateRequest {
     pub branch: String,
     pub source: BranchSource,
     pub no_hooks: bool,
+    /// Create the worktree locked with this reason and leave it locked, instead of the
+    /// transient `creating` lock (hook mode, so there's no unlocked moment).
+    pub keep_lock: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,7 +118,10 @@ pub fn create(repo: &Repo, req: &CreateRequest) -> Result<Created> {
     fs_err::create_dir_all(&repo.worktrees_dir)?;
     let common = git.rev_parse_path("--git-common-dir")?;
     let path_arg = paths::to_git_string(&path);
-    let reason = lock::reason_for(std::process::id(), "creating");
+    let reason = req
+        .keep_lock
+        .clone()
+        .unwrap_or_else(|| lock::reason_for(std::process::id(), "creating"));
     let slot = {
         let slot_lock = SlotLock::acquire(&common)?;
         let slot = slot::allocate(&common, &slot_lock)?;
@@ -173,7 +179,9 @@ pub fn create(repo: &Repo, req: &CreateRequest) -> Result<Created> {
         })
     };
     let result = finish();
-    if let Err(e) = git.run(["worktree", "unlock", &path_arg]) {
+    if req.keep_lock.is_none()
+        && let Err(e) = git.run(["worktree", "unlock", &path_arg])
+    {
         ui::warn(format!(
             "could not unlock {}: {e:#}; run `grove wt unlock {}`",
             path.display(),

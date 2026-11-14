@@ -110,6 +110,7 @@ fn create(input: &Map<String, Value>, log: &mut LogLine) -> Result<PathBuf> {
         &base.oid[..base.oid.len().min(10)],
         base.step.describe()
     ));
+    let keep_lock = agent_lock_reason(&opt_field(input, "session_id"));
     let created = create::create(
         &repo,
         &CreateRequest {
@@ -117,13 +118,16 @@ fn create(input: &Map<String, Value>, log: &mut LogLine) -> Result<PathBuf> {
             branch,
             source: BranchSource::NewBranch(base),
             no_hooks: false,
+            keep_lock: keep_lock.clone(),
         },
     )?;
+    if let Some(reason) = keep_lock {
+        log.detail.push(format!("locked: {reason}"));
+    }
     // The worktree is usable, and failing here would leave it orphaned with Claude giving up.
     for f in &created.hook_failures {
         log.detail.push(format!("after-hook failed: {f}"));
     }
-    lock_for_agent(&repo, &created.path, &opt_field(input, "session_id"), log);
     ui::info(format!(
         "created worktree {} (branch {}, slot {})",
         created.name, created.branch, created.slot
@@ -149,36 +153,19 @@ fn head_base(cwd: &Path) -> Result<ResolvedBase> {
     })
 }
 
-/// Locks a hook-made worktree for the Claude process that asked for it, since Claude Code
-/// doesn't lock worktrees a hook creates. Without the lock, `prune` would remove a live agent's
-/// fresh (and therefore "merged") worktree once it passed `prune.min-age`. The lock goes stale
-/// when that process exits.
-fn lock_for_agent(repo: &Repo, path: &Path, session: &Option<String>, log: &mut LogLine) {
-    let Some(holder) = pid::ancestor_named("claude") else {
-        return;
-    };
-    let reason = lock::reason_for(
+/// The lock a hook-made worktree is created with and keeps, for the Claude process that asked
+/// for it, since Claude Code doesn't lock worktrees a hook creates. Without it, `prune` would
+/// remove a live agent's fresh (and therefore "merged") worktree once it passed `prune.min-age`.
+/// It goes stale when that process exits.
+fn agent_lock_reason(session: &Option<String>) -> Option<String> {
+    let holder = pid::ancestor_named("claude")?;
+    Some(lock::reason_for(
         holder,
         &format!(
             "claude worktree {}",
             session.as_deref().unwrap_or("(no session)")
         ),
-    );
-    match repo.git().output([
-        "worktree",
-        "lock",
-        "--reason",
-        &reason,
-        &paths::to_git_string(path),
-    ]) {
-        Ok(o) if o.success() => log.detail.push(format!("locked: {reason}")),
-        Ok(o) => {
-            let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            ui::warn(format!("could not lock {}: {e}", path.display()));
-            log.detail.push(format!("lock failed: {e}"));
-        }
-        Err(e) => ui::warn(format!("could not lock {}: {e:#}", path.display())),
-    }
+    ))
 }
 
 fn remove(input: &Map<String, Value>, log: &mut LogLine) -> Result<()> {

@@ -793,9 +793,9 @@ fn assess_removal(repo: &Repo, force: bool) -> Result<RemovePlan> {
                     "{p} is locked by running pid {}",
                     l.pid.unwrap_or_default()
                 )),
-                LockKind::NoPid => {
-                    lock_blocks.push(format!("{p} is locked (no pid in the reason)"))
-                }
+                LockKind::NoPid => lock_blocks.push(format!(
+                    "{p} is locked (no pid in grove's `grove pid <N>:` form)"
+                )),
                 LockKind::Stale => notes.push(format!(
                     "{p} has a stale lock (pid {} is not running)",
                     l.pid.unwrap_or_default()
