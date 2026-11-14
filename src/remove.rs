@@ -1,0 +1,767 @@
+//! Removing worktrees: classifying a worktree against the disposition table, and removing one
+//! worktree after claiming it with a lock and re-classifying.
+//!
+//! Every matching row of the table applies; any "block" or "keep" wins over "remove". In prune,
+//! a block keeps the worktree instead of failing the command.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::config::{AutoDelete, format_duration};
+use crate::discover::Repo;
+use crate::git::Git;
+use crate::hooks::{HookEvent, HookFailure, HookRunner};
+use crate::lock::{self, LockInfo, LockKind};
+use crate::merged::{Depth, Merged};
+use crate::paths::{self, Link};
+use crate::pid;
+use crate::plan::{Disposition, PlanAction};
+use crate::ui;
+use crate::wip::{self, WipResult};
+use crate::worktree::{self, LoadOptions, RepoState, Worktree};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scope {
+    /// `wt rm`, merge, hook mode: one explicit target.
+    Single,
+    /// `wt prune` / `repo prune`: merged and age rules apply, and blocks become keeps.
+    Prune,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verdict {
+    Remove,
+    Keep,
+    Block,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Remove => "remove",
+            Verdict::Keep => "keep",
+            Verdict::Block => "block",
+        }
+    }
+}
+
+/// What the user needs to find and release a lock that blocks or keeps a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LockReport {
+    pub worktree: PathBuf,
+    pub lock_file: Option<PathBuf>,
+    /// Verbatim.
+    pub reason: String,
+    pub pid: Option<u32>,
+    pub pid_alive: Option<bool>,
+    pub unlock_commands: Vec<String>,
+}
+
+impl LockReport {
+    fn new(repo: &Repo, wt: &Worktree, lock: &LockInfo) -> LockReport {
+        let mut unlock_commands = vec![format!(
+            "git -C \"{}\" worktree unlock \"{}\"",
+            repo.main.display(),
+            wt.path.display()
+        )];
+        if !wt.foreign {
+            unlock_commands.push(format!("grove wt unlock {}", wt.name));
+        }
+        LockReport {
+            worktree: wt.path.clone(),
+            lock_file: lock.lock_file.clone(),
+            reason: lock.reason.clone(),
+            pid: lock.pid,
+            pid_alive: lock.pid.map(pid::is_alive),
+            unlock_commands,
+        }
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![format!(
+            "lock file: {}",
+            self.lock_file
+                .as_ref()
+                .map_or("(unknown)".into(), |p| p.display().to_string())
+        )];
+        out.push(format!("reason: {:?}", self.reason));
+        if let Some(pid) = self.pid {
+            let state = if self.pid_alive == Some(true) {
+                "alive"
+            } else {
+                "not running"
+            };
+            out.push(format!("pid: {pid} ({state})"));
+        }
+        for c in &self.unlock_commands {
+            out.push(format!("unlock: {c}"));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Assessment {
+    pub verdict: Verdict,
+    /// Every matching row. Rows that block or keep are prefixed `block:` / `keep:`.
+    pub reasons: Vec<String>,
+    /// WIP-commit uncommitted work before removing.
+    pub wip: bool,
+    /// Make the WIP branch contain HEAD even if the tree is clean (detached HEAD on no branch).
+    pub keep_head: bool,
+    /// The dir is gone; only the registration is removed.
+    pub missing: bool,
+    /// Its `.git` link is unusable even after `git worktree repair`.
+    pub broken: bool,
+    pub lock: Option<LockReport>,
+    pub merged: Option<Merged>,
+    #[serde(skip)]
+    blocked: bool,
+    #[serde(skip)]
+    kept: bool,
+}
+
+impl Assessment {
+    fn new() -> Assessment {
+        Assessment {
+            verdict: Verdict::Remove,
+            reasons: Vec::new(),
+            wip: false,
+            keep_head: false,
+            missing: false,
+            broken: false,
+            lock: None,
+            merged: None,
+            blocked: false,
+            kept: false,
+        }
+    }
+
+    fn block(&mut self, why: impl Into<String>) {
+        self.blocked = true;
+        self.reasons.push(format!("block: {}", why.into()));
+    }
+
+    fn keep(&mut self, why: impl Into<String>) {
+        self.kept = true;
+        self.reasons.push(format!("keep: {}", why.into()));
+    }
+
+    fn note(&mut self, why: impl Into<String>) {
+        self.reasons.push(why.into());
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoveOptions {
+    pub scope: Scope,
+    pub disposition: Disposition,
+    pub no_hooks: bool,
+    /// Locks naming these pids count as stale. Hook mode passes grove's ancestor chain; empty
+    /// everywhere else.
+    pub stale_pids: Vec<u32>,
+    /// Prune only.
+    pub min_age: Duration,
+}
+
+impl RemoveOptions {
+    pub fn single(disposition: Disposition, no_hooks: bool) -> RemoveOptions {
+        RemoveOptions {
+            scope: Scope::Single,
+            disposition,
+            no_hooks,
+            stale_pids: Vec::new(),
+            min_age: Duration::ZERO,
+        }
+    }
+
+    /// What classification needs loaded: status and full merged detection.
+    pub fn load_options(&self, only: Option<&Path>) -> LoadOptions {
+        LoadOptions {
+            status: true,
+            merged: Some(Depth::Full),
+            stale_pids: self.stale_pids.clone(),
+            only: only.map(Path::to_path_buf),
+        }
+    }
+}
+
+fn short(oid: &str) -> &str {
+    &oid[..oid.len().min(10)]
+}
+
+/// No local branch (including `wip/` ones) contains `oid`.
+fn on_no_branch(git: &Git, oid: &str) -> Result<bool> {
+    let out = git.text([
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        "--contains",
+        oid,
+        "refs/heads/",
+    ])?;
+    Ok(out.is_empty())
+}
+
+/// Classifies `wt` against every row of the disposition table.
+pub fn classify(
+    repo: &Repo,
+    wt: &Worktree,
+    opts: &RemoveOptions,
+    now: SystemTime,
+) -> Result<Assessment> {
+    let git = repo.git();
+    let mut a = Assessment::new();
+    let d = opts.disposition;
+    let prune = opts.scope == Scope::Prune;
+    a.merged = wt.merged.clone();
+
+    if wt.is_main {
+        a.block("the main checkout is never removed");
+    }
+    if prune && wt.foreign {
+        a.keep("foreign worktree (outside the worktrees dir)");
+    }
+
+    if let Some(l) = &wt.lock {
+        match l.kind {
+            LockKind::Live => a.block(format!(
+                "locked by running pid {}; unlock it manually",
+                l.pid.unwrap_or_default()
+            )),
+            LockKind::NoPid => a.block("locked (no pid in the reason); unlock it manually"),
+            LockKind::Stale => a.note(format!(
+                "stale lock (pid {} is not running)",
+                l.pid.unwrap_or_default()
+            )),
+        }
+        if l.kind != LockKind::Stale {
+            a.lock = Some(LockReport::new(repo, wt, l));
+        }
+    }
+
+    if !wt.exists() {
+        a.missing = true;
+        a.note("dir is missing; unregistering it");
+    } else if wt.prunable.is_some() || wt.status_error.is_some() {
+        a.broken = true;
+        let why = wt
+            .status_error
+            .clone()
+            .or_else(|| wt.prunable.clone())
+            .unwrap_or_default();
+        if !prune && d == Disposition::Force {
+            a.note(format!(
+                "broken even after `git worktree repair` ({why}); deleting it"
+            ));
+        } else {
+            a.block(format!(
+                "broken even after `git worktree repair` ({why}); only `grove wt rm --force {}` deletes it",
+                wt.name
+            ));
+        }
+    } else {
+        if let Some(op) = wt.in_progress {
+            match d {
+                Disposition::Force => a.note(format!("discarding the in-progress {}", op.as_str())),
+                _ => a.block(format!(
+                    "{} in progress; pass --force to discard it",
+                    op.as_str()
+                )),
+            }
+        }
+        let dirty = wt.status.as_ref().map_or(0, |s| s.dirty);
+        if dirty > 0 {
+            match d {
+                Disposition::None => a.block(format!(
+                    "{dirty} uncommitted change(s); pass --wip to save them or --force to discard them"
+                )),
+                Disposition::Wip => {
+                    a.wip = true;
+                    a.note(format!(
+                        "{dirty} uncommitted change(s) saved to {} (ignored files are not saved)",
+                        repo.settings().wip_branch_for(&wt.wip_key())
+                    ));
+                }
+                Disposition::Force => a.note(format!("discarding {dirty} uncommitted change(s)")),
+            }
+        }
+    }
+
+    if wt.detached
+        && let Some(head) = &wt.head
+        && on_no_branch(&git, head)?
+    {
+        let wip = repo.settings().wip_branch_for(&wt.wip_key());
+        let h = short(head);
+        match d {
+            Disposition::None => a.block(format!(
+                "detached HEAD {h} is on no branch; pass --wip to keep it on {wip}"
+            )),
+            Disposition::Wip => {
+                a.keep_head = true;
+                a.note(format!("detached HEAD {h} kept on {wip}"));
+            }
+            Disposition::Force if !prune => {
+                a.note(format!("discarding detached HEAD {h} (on no branch)"))
+            }
+            Disposition::Force => a.keep(format!(
+                "detached HEAD {h} is on no branch; only `grove wt rm --force {}` discards it",
+                wt.name
+            )),
+        }
+    }
+
+    if prune && !wt.is_main {
+        match (&wt.merged, d) {
+            (Some(m), _) => a.note(format!("merged ({} into {})", m.rule.as_str(), m.into)),
+            (None, Disposition::Wip) => a.note("not merged; the branch is kept"),
+            (None, Disposition::Force) => a.keep(
+                "not merged; prune --force never discards unmerged work (use `grove wt rm --force`)",
+            ),
+            (None, Disposition::None) => a.keep("not merged"),
+        }
+        if let Some(age) = wt.age_secs(now)
+            && age < opts.min_age.as_secs()
+        {
+            a.keep(format!(
+                "younger than the minimum age ({})",
+                format_duration(opts.min_age)
+            ));
+        }
+    }
+
+    a.verdict = match (a.blocked, a.kept) {
+        (true, _) if !prune => Verdict::Block,
+        (true, _) | (_, true) => Verdict::Keep,
+        _ => Verdict::Remove,
+    };
+    Ok(a)
+}
+
+/// The plan entry for `wt`. A confirmed removal proceeds only if this is unchanged.
+pub fn plan_action(wt: &Worktree, a: &Assessment, disposition: Disposition) -> PlanAction {
+    PlanAction {
+        target: wt.path.to_string_lossy().into_owned(),
+        head: wt.head.clone(),
+        status: wt.status_fingerprint().map(String::from),
+        action: a.verdict.as_str().into(),
+        disposition,
+        reasons: a.reasons.clone(),
+    }
+}
+
+/// Loads `repo`, first running `git worktree repair` on worktrees whose dir exists but whose
+/// `.git` file is gone (it restores the file from the admin dir). Repair exits 1 even when it
+/// works, so its result is judged by the reload.
+pub fn load_repaired(repo: &Repo, opts: &LoadOptions) -> Result<RepoState> {
+    let state = RepoState::load(repo, opts)?;
+    let broken: Vec<&Worktree> = state
+        .worktrees
+        .iter()
+        .filter(|w| w.prunable.is_some() && w.exists())
+        .filter(|w| opts.only.as_deref().is_none_or(|p| paths::eq(p, &w.path)))
+        .collect();
+    if broken.is_empty() {
+        return Ok(state);
+    }
+    let git = repo.git();
+    for wt in broken {
+        ui::info(format!("repairing {}", wt.path.display()));
+        let out = git.output(["worktree", "repair", &paths::to_git_string(&wt.path)])?;
+        ui::debug(String::from_utf8_lossy(&out.stderr));
+    }
+    RepoState::load(repo, opts)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Removed {
+    pub name: String,
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub slot: Option<u32>,
+    pub wip: Option<WipResult>,
+    pub branch_deleted: Option<String>,
+    pub unlinked: Vec<Link>,
+    pub reasons: Vec<String>,
+    #[serde(skip)]
+    pub hook_failures: Vec<HookFailure>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    Removed(Box<Removed>),
+    /// Classified as not removable; nothing was changed.
+    Refused {
+        path: PathBuf,
+        assessment: Assessment,
+    },
+    /// The target no longer matches the confirmed plan (or couldn't be claimed); nothing was
+    /// changed.
+    Changed {
+        path: PathBuf,
+        why: String,
+    },
+}
+
+/// Classifies one worktree as it is now, without claiming or removing it. Repairs it first if
+/// its `.git` file is gone.
+pub fn assess(
+    repo: &Repo,
+    path: &Path,
+    opts: &RemoveOptions,
+) -> Result<Option<(Worktree, Assessment)>> {
+    let state = load_repaired(repo, &opts.load_options(Some(path)))?;
+    let Some(wt) = state.by_path(path) else {
+        return Ok(None);
+    };
+    let a = classify(repo, wt, opts, SystemTime::now())?;
+    Ok(Some((wt.clone(), a)))
+}
+
+/// Removes the worktree at `path`: claims it with a `grove pid <self>: removing` lock (taking
+/// over a stale lock), re-classifies it, and removes it only if the verdict is "remove" and,
+/// when `expected` is given (a confirmed plan), the plan entry is unchanged.
+///
+/// Changes the process cwd to the repo dir if it is inside the worktree.
+pub fn remove(
+    repo: &Repo,
+    path: &Path,
+    opts: &RemoveOptions,
+    expected: Option<&PlanAction>,
+) -> Result<Outcome> {
+    let git = repo.git();
+    let path_arg = paths::to_git_string(path);
+    let light = LoadOptions {
+        stale_pids: opts.stale_pids.clone(),
+        only: Some(path.to_path_buf()),
+        ..Default::default()
+    };
+    let state = load_repaired(repo, &light)?;
+    let Some(before) = state.by_path(path) else {
+        if expected.is_some() {
+            return Ok(Outcome::Changed {
+                path: path.to_path_buf(),
+                why: "no longer a registered worktree".into(),
+            });
+        }
+        bail!("{} is not a worktree of {}", path.display(), repo.name);
+    };
+    if before.is_main {
+        let mut a = Assessment::new();
+        a.block("the main checkout is never removed");
+        a.verdict = Verdict::Block;
+        return Ok(Outcome::Refused {
+            path: path.to_path_buf(),
+            assessment: a,
+        });
+    }
+
+    let pre_lock = before.lock.clone();
+    let claim_reason = lock::reason_for(std::process::id(), "removing");
+    let claim = |unlock_first: bool| -> bool {
+        if unlock_first
+            && !git
+                .output(["worktree", "unlock", &path_arg])
+                .is_ok_and(|o| o.success())
+        {
+            return false;
+        }
+        git.output(["worktree", "lock", "--reason", &claim_reason, &path_arg])
+            .is_ok_and(|o| o.success())
+    };
+    let claimed = match pre_lock.as_ref().map(|l| l.kind) {
+        None => claim(false),
+        Some(LockKind::Stale) => claim(true),
+        Some(_) => false,
+    };
+    let release = || {
+        if claimed {
+            let _ = git.output(["worktree", "unlock", &path_arg]);
+        }
+    };
+
+    let state = match RepoState::load(repo, &opts.load_options(Some(path))) {
+        Ok(s) => s,
+        Err(e) => {
+            release();
+            return Err(e);
+        }
+    };
+    let Some(wt) = state.by_path(path) else {
+        release();
+        return Ok(Outcome::Changed {
+            path: path.to_path_buf(),
+            why: "no longer a registered worktree".into(),
+        });
+    };
+    let mut wt = wt.clone();
+    if claimed && wt.lock.as_ref().is_some_and(|l| l.reason == claim_reason) {
+        wt.lock = pre_lock;
+    }
+    let a = match classify(repo, &wt, opts, SystemTime::now()) {
+        Ok(a) => a,
+        Err(e) => {
+            release();
+            return Err(e);
+        }
+    };
+
+    if let Some(expected) = expected {
+        let now = plan_action(&wt, &a, opts.disposition);
+        if now != *expected {
+            release();
+            return Ok(Outcome::Changed {
+                path: path.to_path_buf(),
+                why: describe_change(expected, &now),
+            });
+        }
+    }
+    if a.verdict != Verdict::Remove {
+        release();
+        return Ok(Outcome::Refused {
+            path: path.to_path_buf(),
+            assessment: a,
+        });
+    }
+    if !claimed {
+        return Ok(Outcome::Changed {
+            path: path.to_path_buf(),
+            why: "another process locked it while grove was claiming it".into(),
+        });
+    }
+
+    match execute(repo, &state, &wt, &a, opts) {
+        Ok(r) => Ok(Outcome::Removed(Box::new(r))),
+        Err(e) => {
+            if git
+                .output(["worktree", "list", "--porcelain", "-z"])
+                .is_ok_and(|o| {
+                    worktree::parse_porcelain(&o.stdout)
+                        .iter()
+                        .any(|w| paths::eq(&w.path, path))
+                })
+            {
+                release();
+            }
+            Err(e)
+        }
+    }
+}
+
+fn describe_change(planned: &PlanAction, now: &PlanAction) -> String {
+    if planned.head != now.head {
+        "HEAD moved".into()
+    } else if planned.status != now.status {
+        "its uncommitted changes changed".into()
+    } else if planned.action != now.action {
+        format!("it would now be `{}`", now.action)
+    } else {
+        format!("its state changed: {}", now.reasons.join("; "))
+    }
+}
+
+/// Moves the process out of `dir` (to `to`) so the dir can be deleted.
+fn leave_dir(dir: &Path, to: &Path) {
+    if let Ok(cwd) = std::env::current_dir()
+        && paths::starts_with(&paths::absolutize(&cwd, &cwd), dir)
+    {
+        let _ = std::env::set_current_dir(to);
+    }
+}
+
+fn execute(
+    repo: &Repo,
+    state: &RepoState,
+    wt: &Worktree,
+    a: &Assessment,
+    opts: &RemoveOptions,
+) -> Result<Removed> {
+    let settings = repo.settings();
+    let git = repo.git();
+    let runner = HookRunner::new(&settings.hooks, opts.no_hooks);
+    let mut env = repo.hook_env();
+    env.worktree = Some(wt.path.clone());
+    env.worktree_name = Some(wt.name.clone());
+    env.branch = wt.branch.clone();
+    env.slot = wt.slot;
+    env.disposition = Some(opts.disposition);
+    let hook_cwd = if wt.exists() { &wt.path } else { &repo.dir };
+    runner.run_before(HookEvent::BeforeWorktreeRemove, hook_cwd, &env)?;
+
+    leave_dir(&wt.path, &repo.dir);
+
+    let wip_branch = settings.wip_branch_for(&wt.wip_key());
+    let label = wt.wip_key();
+    let wip = if a.wip {
+        wip::save(
+            &wt.path,
+            wt.head.as_deref(),
+            &wip_branch,
+            &label,
+            a.keep_head,
+        )?
+    } else if a.keep_head {
+        let head = wt
+            .head
+            .as_deref()
+            .context("detached worktree without a HEAD")?;
+        Some(wip::pin(&git, head, &wip_branch, &label)?)
+    } else {
+        None
+    };
+    if let Some(w) = &wip {
+        ui::info(format!(
+            "saved {} to {} ({})",
+            wt.name,
+            w.branch,
+            short(&w.commit)
+        ));
+    }
+    env.wip_branch = wip.as_ref().map(|w| w.branch.clone());
+
+    let unlinked = if wt.exists() {
+        paths::unlink_all(&wt.path)
+            .with_context(|| format!("removing links inside {}", wt.path.display()))?
+    } else {
+        Vec::new()
+    };
+    let relink_hint = || {
+        if unlinked.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = unlinked
+                .iter()
+                .map(|l| {
+                    format!(
+                        "\n  {} -> {}",
+                        l.path.display(),
+                        l.target
+                            .as_ref()
+                            .map_or("?".into(), |t| t.display().to_string())
+                    )
+                })
+                .collect();
+            format!("; these links were already removed:{}", list.concat())
+        }
+    };
+
+    let path_arg = paths::to_git_string(&wt.path);
+    let out = git.output(["worktree", "remove", "-f", "-f", &path_arg])?;
+    if !out.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if a.broken {
+            ui::warn(format!(
+                "git worktree remove failed ({stderr}); deleting it directly"
+            ));
+            delete_broken(state, wt).with_context(relink_hint)?;
+        } else {
+            bail!(
+                "`git worktree remove` failed for {}: {stderr}{}",
+                wt.path.display(),
+                relink_hint()
+            );
+        }
+    }
+    if wt.path.exists() {
+        // git can exit 0 and leave the dir behind (e.g. with links it didn't remove).
+        // remove_dir_all doesn't follow links.
+        std::fs::remove_dir_all(&wt.path)
+            .with_context(|| format!("deleting {}{}", wt.path.display(), relink_hint()))?;
+    }
+
+    let branch_deleted = match delete_branch(repo, state, wt) {
+        Ok(b) => b,
+        Err(e) => {
+            ui::warn(format!("{e:#}"));
+            None
+        }
+    };
+    let hook_failures = runner.run_after(HookEvent::AfterWorktreeRemove, &repo.dir, &env);
+    Ok(Removed {
+        name: wt.name.clone(),
+        path: wt.path.clone(),
+        branch: wt.branch.clone(),
+        slot: wt.slot,
+        wip,
+        branch_deleted,
+        unlinked,
+        reasons: a.reasons.clone(),
+        hook_failures,
+    })
+}
+
+/// Deletes a worktree git can't remove: only its own admin dir (never a repo-wide
+/// `git worktree prune`), then its dir.
+fn delete_broken(state: &RepoState, wt: &Worktree) -> Result<()> {
+    let admin = wt
+        .git_dir
+        .as_deref()
+        .with_context(|| format!("no admin dir found for {}", wt.path.display()))?;
+    let admins = state.common_dir.join("worktrees");
+    if !admin.parent().is_some_and(|p| paths::eq(p, &admins)) {
+        bail!(
+            "refusing to delete {}: not under {}",
+            admin.display(),
+            admins.display()
+        );
+    }
+    fs_err::remove_dir_all(admin)?;
+    if wt.path.exists() {
+        fs_err::remove_dir_all(&wt.path)?;
+    }
+    Ok(())
+}
+
+/// Deletes the worktree's branch when it is merged, grove created it, `auto-delete` allows it,
+/// no other worktree has it checked out, and it isn't a WIP branch.
+fn delete_branch(repo: &Repo, state: &RepoState, wt: &Worktree) -> Result<Option<String>> {
+    let settings = repo.settings();
+    let Some(branch) = wt.branch.as_deref().filter(|_| !wt.detached) else {
+        return Ok(None);
+    };
+    if settings.branch.auto_delete != AutoDelete::Created || is_wip_branch(repo, branch) {
+        return Ok(None);
+    }
+    let git = repo.git();
+    if git
+        .config_get(&format!("branch.{branch}.grove-created"))?
+        .as_deref()
+        != Some("true")
+        || !git.ref_exists(&format!("refs/heads/{branch}"))?
+    {
+        return Ok(None);
+    }
+    let elsewhere = state
+        .worktrees
+        .iter()
+        .any(|o| !paths::eq(&o.path, &wt.path) && o.branch.as_deref() == Some(branch));
+    if elsewhere {
+        return Ok(None);
+    }
+    let main_branch = state.main().branch.clone();
+    let merged = worktree::merged_for(&git, wt, main_branch.as_deref(), repo, Depth::Full)?;
+    if merged.is_none() {
+        ui::info(format!("kept branch {branch} (not merged)"));
+        return Ok(None);
+    }
+    git.run(["branch", "-D", branch])
+        .with_context(|| format!("deleting branch {branch}"))?;
+    Ok(Some(branch.to_string()))
+}
+
+fn is_wip_branch(repo: &Repo, branch: &str) -> bool {
+    let prefix = repo
+        .settings()
+        .wip
+        .branch
+        .split("{branch}")
+        .next()
+        .unwrap_or_default();
+    branch.starts_with("wip/") || (!prefix.is_empty() && branch.starts_with(prefix))
+}

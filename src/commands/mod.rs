@@ -1,6 +1,7 @@
 mod config;
 mod ls;
 mod path;
+mod prune;
 mod slot;
 mod wt;
 
@@ -45,15 +46,50 @@ pub fn run(cli: &Cli) -> Result<()> {
                     no_fetch,
                     no_hooks,
                 } => wt::checkout(&ctx, g, branch, name.as_deref(), *no_fetch, *no_hooks),
-                WorktreeCommand::Rm { .. } => not_yet("wt rm"),
+                WorktreeCommand::Rm {
+                    target,
+                    disposition,
+                    dry_run,
+                    no_hooks,
+                } => wt::rm(
+                    &ctx,
+                    g,
+                    target.as_deref(),
+                    disposition.disposition(),
+                    *dry_run,
+                    *no_hooks,
+                ),
                 WorktreeCommand::Merge { .. } => not_yet("wt merge"),
-                WorktreeCommand::Prune { .. } => not_yet("wt prune"),
+                WorktreeCommand::Prune {
+                    disposition,
+                    min_age,
+                    confirm,
+                    no_hooks,
+                } => prune::wt(
+                    &ctx,
+                    g,
+                    disposition.disposition(),
+                    min_age.as_deref(),
+                    confirm,
+                    *no_hooks,
+                ),
                 WorktreeCommand::Lock { name, reason, pid } => {
                     wt::lock(&ctx, name.as_deref(), reason.as_deref(), *pid)
                 }
                 WorktreeCommand::Unlock { name } => wt::unlock(&ctx, name.as_deref()),
             }
         }
+        Command::Repo(RepoCommand::Prune {
+            disposition,
+            confirm,
+            no_hooks,
+        }) => prune::repo(
+            &Context::discover(g)?,
+            g,
+            disposition.disposition(),
+            confirm,
+            *no_hooks,
+        ),
         Command::Repo(cmd) => not_yet(match cmd {
             RepoCommand::Init { .. } => "repo init",
             RepoCommand::InitRoot { .. } => "repo init-root",
@@ -61,7 +97,7 @@ pub fn run(cli: &Cli) -> Result<()> {
             RepoCommand::Create { .. } => "repo create",
             RepoCommand::Rename { .. } => "repo rename",
             RepoCommand::Remove { .. } => "repo remove",
-            RepoCommand::Prune { .. } => "repo prune",
+            RepoCommand::Prune { .. } => unreachable!(),
         }),
         Command::Hook(cmd) => not_yet(match cmd {
             HookCommand::WorktreeCreate => "hook worktree-create",

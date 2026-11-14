@@ -246,7 +246,8 @@ impl TestEnv {
 
     /// The admin dir of a linked worktree.
     pub fn admin_dir(&self, wt: &Path) -> PathBuf {
-        PathBuf::from(self.git(wt, &["rev-parse", "--path-format=absolute", "--git-dir"]))
+        let raw = self.git(wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+        dunce::canonicalize(&raw).unwrap_or_else(|_| PathBuf::from(raw))
     }
 }
 

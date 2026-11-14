@@ -1,4 +1,4 @@
-//! `wt new`, `wt checkout`, `wt lock`, `wt unlock`.
+//! `wt new`, `wt checkout`, `wt rm`, `wt lock`, `wt unlock`.
 
 use std::path::Path;
 
@@ -10,6 +10,8 @@ use crate::cli::GlobalArgs;
 use crate::create::{self, BranchSource, CreateRequest, Created};
 use crate::discover::{Context, Repo};
 use crate::error::GroveError;
+use crate::plan::Disposition;
+use crate::remove::{self, Assessment, Outcome, RemoveOptions, Removed, Verdict};
 use crate::worktree::{LoadOptions, RepoState, Worktree};
 use crate::{hooks, lock, naming, paths, ui};
 
@@ -217,6 +219,94 @@ fn target<'a>(
         .into());
     }
     Ok(wt)
+}
+
+fn print_assessment(name: &str, a: &Assessment) {
+    ui::info(format!("{name}: {}", a.verdict.as_str()));
+    for r in &a.reasons {
+        ui::info(format!("  {r}"));
+    }
+    if let Some(l) = &a.lock {
+        for line in l.lines() {
+            ui::info(format!("  {line}"));
+        }
+    }
+}
+
+fn blocked(a: &Assessment) -> anyhow::Error {
+    GroveError::Blocked {
+        reasons: a
+            .reasons
+            .iter()
+            .filter_map(|r| r.strip_prefix("block: ").or(r.strip_prefix("keep: ")))
+            .map(String::from)
+            .collect(),
+    }
+    .into()
+}
+
+pub fn report_removed(r: &Removed) {
+    ui::info(format!(
+        "removed worktree {} ({})",
+        r.name,
+        r.path.display()
+    ));
+    if let Some(b) = &r.branch_deleted {
+        ui::info(format!("deleted branch {b}"));
+    }
+}
+
+pub fn rm(
+    ctx: &Context,
+    global: &GlobalArgs,
+    arg: Option<&str>,
+    disposition: Disposition,
+    dry_run: bool,
+    no_hooks: bool,
+) -> Result<()> {
+    let repo = selected_repo(ctx)?;
+    let state = RepoState::load(repo, &LoadOptions::default())?;
+    let wt = target(ctx, repo, &state, arg)?;
+    let opts = RemoveOptions::single(disposition, no_hooks);
+
+    if dry_run {
+        let (wt, a) = remove::assess(repo, &wt.path, &opts)?
+            .with_context(|| format!("{} is no longer a worktree", wt.path.display()))?;
+        if global.json {
+            ui::print_json(&serde_json::json!({ "path": wt.path, "assessment": a }))?;
+        } else {
+            print_assessment(&wt.name, &a);
+        }
+        return if a.verdict == Verdict::Remove {
+            Ok(())
+        } else {
+            Err(GroveError::Silent(crate::error::EXIT_BLOCKED).into())
+        };
+    }
+
+    match remove::remove(repo, &wt.path, &opts, None)? {
+        Outcome::Removed(r) => {
+            if global.json {
+                ui::print_json(&r)?;
+            } else {
+                report_removed(&r);
+            }
+            hooks::check_failures(r.hook_failures)
+        }
+        Outcome::Refused { assessment, .. } => {
+            if global.json {
+                ui::print_json(&serde_json::json!({ "path": wt.path, "assessment": assessment }))?;
+            } else if let Some(l) = &assessment.lock {
+                for line in l.lines() {
+                    ui::info(format!("  {line}"));
+                }
+            }
+            Err(blocked(&assessment))
+        }
+        Outcome::Changed { why, .. } => {
+            bail!("{} changed while removing: {why}", wt.path.display())
+        }
+    }
 }
 
 pub fn lock(

@@ -15,8 +15,10 @@ pub mod naming;
 pub mod paths;
 pub mod pid;
 pub mod plan;
+pub mod remove;
 pub mod slot;
 pub mod ui;
+pub mod wip;
 pub mod worktree;
 
 #[cfg(test)]
