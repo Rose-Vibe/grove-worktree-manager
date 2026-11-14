@@ -937,13 +937,16 @@ fn assess_removal(repo: &Repo, force: bool) -> Result<RemovePlan> {
 
 /// Entries `git status --ignored=matching` reports; an ignored dir counts once.
 fn count_ignored(checkout: &Path) -> Result<usize> {
-    let raw = Git::new(checkout).read_only().run([
-        "status",
-        "--porcelain=v2",
-        "-z",
-        "--ignored=matching",
-        "--untracked-files=normal",
-    ])?;
+    let raw = Git::new(checkout)
+        .read_only()
+        .config(worktree::NO_FSMONITOR)
+        .run([
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--ignored=matching",
+            "--untracked-files=normal",
+        ])?;
     Ok(raw
         .split(|b| *b == 0)
         .filter(|f| f.starts_with(b"! "))

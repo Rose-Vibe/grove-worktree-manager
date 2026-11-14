@@ -998,7 +998,11 @@ fn nested_git_repos_block_until_forced() {
 #[test]
 fn wip_refuses_to_record_changed_gitlinks() {
     let env = TestEnv::new();
-    let repo = env.repo(&env.dir, "alpha");
+    let repo = env.repo_with_config(
+        &env.dir,
+        "alpha",
+        "[hooks]\nbefore-worktree-remove = ['echo ran > \"$GROVE_REPO_DIR/hook-ran\"']\n",
+    );
     let main = env.main_of(&repo);
     let first = env.git(&main, &["rev-parse", "HEAD"]);
     let second = env.commit_file(&main, "m.txt", "m\n", "second");
@@ -1024,14 +1028,40 @@ fn wip_refuses_to_record_changed_gitlinks() {
         ],
     );
 
+    // Refused at classification: dry runs show it, and no hook runs.
+    env.grove(&repo)
+        .args(["wt", "rm", "w", "--wip", "--dry-run"])
+        .assert()
+        .code(4)
+        .stderr(contains("gitlink"));
     env.grove(&repo)
         .args(["wt", "rm", "w", "--wip"])
         .assert()
         .code(4)
         .stderr(contains("gitlink"));
+    assert!(!repo.join("hook-ran").exists());
     assert!(w.exists() && registered(&env, &repo, &w));
     assert!(!branch_exists(&env, &repo, "wip/w"));
     assert!(!env.admin_dir(&w).join("locked").exists());
+}
+
+#[test]
+fn registration_inside_with_its_dir_gone_does_not_block() {
+    let env = TestEnv::new();
+    let repo = env.repo(&env.dir, "alpha");
+    let main = env.main_of(&repo);
+    let outer = new_wt(&env, &repo, "outer");
+    let inner = outer.join("sub").join("inner");
+    env.git(
+        &main,
+        &["worktree", "add", "-q", "--detach", inner.to_str().unwrap()],
+    );
+    fs::remove_dir_all(outer.join("sub")).unwrap();
+    env.grove(&repo)
+        .args(["wt", "rm", "outer"])
+        .assert()
+        .success();
+    assert_gone(&env, &repo, &outer);
 }
 
 #[test]

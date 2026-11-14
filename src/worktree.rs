@@ -468,7 +468,8 @@ impl RepoState {
         }
         let all: Vec<PathBuf> = raw
             .iter()
-            .filter(|r| !r.bare)
+            // A prunable registration whose dir is gone holds nothing to lose.
+            .filter(|r| !r.bare && (r.prunable.is_none() || r.path.exists()))
             .map(|r| r.path.clone())
             .collect();
         for wt in &mut worktrees {

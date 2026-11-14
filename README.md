@@ -223,7 +223,7 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
 | another registered worktree inside it | block | block | block |
 | a nested git repo that isn't a submodule (even if ignored) | block | block | discard |
 | initialized submodules | block | block | discard |
-| WIP would change a gitlink | | block | |
+| WIP would change a gitlink (checked before the hooks, and again when saving) | | block | |
 | **live** lock (reason names a running pid) | block | block | block |
 | stale lock (reason names a pid that exited) | remove | remove | remove |
 | lock without a pid | block | block | block |
@@ -254,6 +254,8 @@ and `--force` conflict. Every matching row applies, and any "block" or "keep" wi
   on disk and differs from its index entry (compared with `git hash-object`, so autocrlf and
   `.gitattributes` filters apply). Flagged files absent from disk, e.g. outside a sparse checkout,
   don't count. `--wip` saves these edits too; the worktree's own index keeps its flags.
+- These checks and the WIP staging run with `core.fsmonitor=false`, so a stale fsmonitor daemon
+  can't hide changes.
 - Repair only happens while actually removing an explicit `wt rm <name>` target whose dir has no
   `.git` at all. `git worktree repair` binds whatever is in the dir, so dry runs and plans never run
   it.
@@ -316,6 +318,12 @@ Whenever a lock blocks or keeps a worktree, grove prints (and `--json` carries):
 A pid is read only from reasons in grove's own format, `grove pid <N>: <what>` (what
 `grove wt lock --pid N` writes). Any other reason, even one mentioning a pid, counts as a lock
 without a pid.
+
+Such locks never go stale. Locks written by other tools in an older style (for example
+`claude agent pid 1234`) therefore block `wt rm`, prune and `repo remove` even after that process
+has exited, until someone unlocks them by hand. Check that nothing still uses the worktree, then
+run `grove wt unlock <name>` or `git -C <main> worktree unlock <path>` (both are printed in the
+lock report).
 
 ## Hooks
 

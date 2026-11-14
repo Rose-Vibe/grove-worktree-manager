@@ -96,13 +96,13 @@ pub fn save(
         // The empty tree, hashed so sha256 repos work too.
         None => git.text(["hash-object", "-t", "tree", "--stdin"])?,
     };
-    let changed = changed_gitlinks(&git, &head_tree, &tree)?;
+    // Classification already refuses staged gitlink changes; this also catches a before hook
+    // staging one.
+    let changed =
+        changed_gitlinks(&git.run(["diff-tree", "-r", "-z", "--no-renames", &head_tree, &tree])?);
     if !changed.is_empty() {
         return Err(GroveError::Blocked {
-            reasons: vec![format!(
-                "the WIP commit would change gitlink(s) {}, which record only a commit id, not the submodule's work; commit and push inside the submodule, or pass --force to discard",
-                changed.join(", ")
-            )],
+            reasons: vec![gitlink_refusal(&changed)],
         }
         .into());
     }
@@ -169,9 +169,33 @@ fn stage_hidden_changes(path: &Path, staged: &Git) -> Result<()> {
     Ok(())
 }
 
-/// Paths whose gitlink (mode 160000) entry differs between two trees.
-fn changed_gitlinks(git: &Git, from: &str, to: &str) -> Result<Vec<String>> {
-    let raw = git.run(["diff-tree", "-r", "-z", "--no-renames", from, to])?;
+pub fn gitlink_refusal(paths: &[String]) -> String {
+    format!(
+        "the WIP commit would change gitlink(s) {}, which record only a commit id, not the submodule's work; commit and push inside the submodule, or pass --force to discard",
+        paths.join(", ")
+    )
+}
+
+/// Gitlinks of the checkout at `path` whose staged commit differs from `head`'s (`None` when
+/// unborn): a WIP commit would record them.
+pub fn staged_gitlink_changes(path: &Path, head: Option<&str>) -> Result<Vec<String>> {
+    let git = Git::new(path).read_only();
+    let base = match head {
+        Some(h) => h.to_string(),
+        None => git.text(["hash-object", "-t", "tree", "--stdin"])?,
+    };
+    Ok(changed_gitlinks(&git.run([
+        "diff-index",
+        "--cached",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=none",
+        &base,
+    ])?))
+}
+
+/// Paths whose gitlink (mode 160000) entry changed in raw `-z` diff output.
+fn changed_gitlinks(raw: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut fields = raw.split(|b| *b == 0);
     while let Some(meta) = fields.next() {
@@ -185,7 +209,7 @@ fn changed_gitlinks(git: &Git, from: &str, to: &str) -> Result<Vec<String>> {
             out.push(String::from_utf8_lossy(path).into_owned());
         }
     }
-    Ok(out)
+    out
 }
 
 /// Makes `refs/heads/<wip_branch>` contain `head` without looking at any worktree: creates the

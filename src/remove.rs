@@ -392,6 +392,12 @@ fn classify_with(
             }
             a.nested_scan = Some(scan);
         }
+        if d == Disposition::Wip {
+            let changed = wip::staged_gitlink_changes(&wt.path, wt.head.as_deref())?;
+            if !changed.is_empty() {
+                a.block(wip::gitlink_refusal(&changed));
+            }
+        }
     }
 
     if wt.detached
