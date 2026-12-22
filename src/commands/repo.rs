@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::cli::{ConfirmArgs, GlobalArgs};
-use crate::config::{self, REPO_FILE, ROOT_FILE};
+use crate::config::{self, AutoTrust, REPO_FILE, ROOT_FILE};
 use crate::discover::{self, Context, Repo, Root, Selection};
 use crate::error::GroveError;
 use crate::git::{self, Git};
@@ -16,12 +16,16 @@ use crate::lock::LockKind;
 use crate::plan::{self, Disposition, Gate, Plan, PlanAction};
 use crate::remove::LockReport;
 use crate::worktree::{self, LoadOptions, RepoState};
-use crate::{naming, paths, ui};
+use crate::{naming, paths, trust, ui};
 
 const REPO_FILE_TEXT: &str = "# grove repo config; `grove config` shows the resolved settings.\n";
 
 fn write_repo_file(repo_dir: &Path) -> Result<()> {
-    fs_err::write(repo_dir.join(REPO_FILE), REPO_FILE_TEXT)?;
+    let path = repo_dir.join(REPO_FILE);
+    fs_err::write(&path, REPO_FILE_TEXT)?;
+    if discover::repo_auto_trust(repo_dir) == AutoTrust::Never {
+        trust::approve_own(&path, REPO_FILE_TEXT)?;
+    }
     Ok(())
 }
 
@@ -266,7 +270,12 @@ pub fn clone(ctx: &Context, global: &GlobalArgs, remote: &str, name: Option<&str
         return Err(e);
     }
     write_repo_file(&repo_dir)?;
-    report_new_repo(global, &repo_dir, &repo_dir.join(&name), "cloned into")
+    let main = repo_dir.join(&name);
+    // Settle a config the clone brought along now, rather than on the first `wt` command there.
+    if main.join(REPO_FILE).is_file() {
+        discover::find_repo_dir(&main)?;
+    }
+    report_new_repo(global, &repo_dir, &main, "cloned into")
 }
 
 pub fn create(ctx: &Context, global: &GlobalArgs, name: &str) -> Result<()> {

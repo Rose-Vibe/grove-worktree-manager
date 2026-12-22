@@ -5,6 +5,7 @@ mod path;
 mod prune;
 mod repo;
 mod slot;
+mod trust;
 mod wt;
 
 use anyhow::Result;
@@ -16,6 +17,11 @@ use crate::discover::Context;
 
 pub fn run(cli: &Cli) -> Result<()> {
     let g = &cli.global;
+    let acts = matches!(
+        cli.command,
+        Command::Worktree(_) | Command::Repo(_) | Command::Trust { .. }
+    );
+    crate::trust::configure(g.trust, g.non_interactive, acts);
     match &cli.command {
         Command::Config => config::run(&Context::discover(g)?, g),
         Command::Ls(args) => ls::run(&Context::discover(g)?, g, args),
@@ -152,6 +158,7 @@ pub fn run(cli: &Cli) -> Result<()> {
                 RepoCommand::Prune { .. } => unreachable!("handled above"),
             }
         }
+        Command::Trust { path } => trust::run(path),
         Command::Hook(cmd) => hook::run(cmd),
     }
 }

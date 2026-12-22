@@ -6,10 +6,13 @@ use anyhow::{Context as _, Result, bail};
 use serde::Serialize;
 
 use crate::cli::GlobalArgs;
-use crate::config::{self, REPO_FILE, ROOT_FILE, RepoFile, Resolved, RootFile, Settings};
+use crate::config::{
+    self, AutoTrust, REPO_FILE, ROOT_FILE, RepoFile, Resolved, RootFile, Settings,
+};
 use crate::git::Git;
 use crate::hooks::HookEnv;
 use crate::paths;
+use crate::trust::{self, Kind};
 
 #[derive(Debug, Clone)]
 pub struct Root {
@@ -22,23 +25,43 @@ pub struct Root {
 }
 
 impl Root {
+    /// Loads `<config_dir>/grove.root.toml`; an error if it isn't trusted.
     pub fn load(config_dir: &Path) -> Result<Root> {
+        Root::load_trusted(config_dir)?.ok_or_else(|| untrusted_error(&config_dir.join(ROOT_FILE)))
+    }
+
+    /// `None` if the file isn't trusted. What a root file says can't change its own trust.
+    fn load_trusted(config_dir: &Path) -> Result<Option<Root>> {
         let config_path = config_dir.join(ROOT_FILE);
-        let file = config::load_root_file(&config_path)?;
+        let Some(text) = trust::read(&config_path, Kind::Root, AutoTrust::Untracked)? else {
+            return Ok(None);
+        };
+        let file = config::parse_root_file(&config_path, &text)?;
         let repos_dir = match file.repos.as_deref() {
             Some(rel) => paths::absolutize(Path::new(rel), config_dir),
             None => config_dir.to_path_buf(),
         };
-        Ok(Root {
+        Ok(Some(Root {
             config_dir: config_dir.to_path_buf(),
             config_path,
             repos_dir,
             file,
-        })
+        }))
     }
 
-    /// Immediate children of the repos dir that contain `grove.repo.toml`, sorted by name.
+    /// Immediate children of the repos dir with a trusted `grove.repo.toml`, sorted by name.
     pub fn repo_dirs(&self) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for dir in self.marked_dirs()? {
+            if read_repo_file(&dir)?.is_some() {
+                out.push(dir);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Root::repo_dirs`] before the trust check.
+    fn marked_dirs(&self) -> Result<Vec<PathBuf>> {
         let mut out = Vec::new();
         let entries = fs_err::read_dir(&self.repos_dir)?;
         for entry in entries {
@@ -59,15 +82,19 @@ impl Root {
             .is_some_and(|parent| paths::eq(parent, &self.repos_dir))
     }
 
-    /// The repo dir named `name` (case-insensitively), if it has `grove.repo.toml`.
+    /// The repo dir named `name` (case-insensitively), if it has a trusted `grove.repo.toml`.
     pub fn find_repo(&self, name: &str) -> Result<Option<PathBuf>> {
         if !self.repos_dir.is_dir() {
             return Ok(None);
         }
-        Ok(self.repo_dirs()?.into_iter().find(|d| {
+        let dir = self.marked_dirs()?.into_iter().find(|d| {
             d.file_name()
                 .is_some_and(|n| paths::name_eq(&n.to_string_lossy(), name))
-        }))
+        });
+        match dir {
+            Some(d) if read_repo_file(&d)?.is_some() => Ok(Some(d)),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -104,11 +131,12 @@ pub struct Repo {
 
 impl Repo {
     /// Loads `<dir>/grove.repo.toml` and resolves settings against `root` (found by walking up
-    /// from `dir` when `None`).
+    /// from `dir` when `None`). An error if the repo file isn't trusted.
     pub fn load(dir: &Path, root: Option<Root>, selection: Selection) -> Result<Repo> {
         let dir = paths::absolutize(dir, Path::new("."));
         let config_path = dir.join(REPO_FILE);
-        let file = config::load_repo_file(&config_path)?;
+        let text = read_repo_file(&dir)?.ok_or_else(|| untrusted_error(&config_path))?;
+        let file = config::parse_repo_file(&config_path, &text)?;
         let name = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -228,27 +256,63 @@ impl Repo {
     }
 }
 
-/// The nearest ancestor of `start` (inclusive) containing `marker`.
-pub fn find_up(start: &Path, marker: &str) -> Option<PathBuf> {
+fn untrusted_error(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!("{} is not trusted (see `grove trust`)", path.display())
+}
+
+/// Ancestors of `start` (inclusive) containing `marker`, nearest first.
+fn find_up<'a>(start: &'a Path, marker: &'a str) -> impl Iterator<Item = &'a Path> {
     start
         .ancestors()
-        .find(|dir| dir.join(marker).is_file())
-        .map(Path::to_path_buf)
+        .filter(move |dir| dir.join(marker).is_file())
 }
 
+/// The nearest trusted root at or above `start`.
 pub fn find_root(start: &Path) -> Result<Option<Root>> {
-    find_up(start, ROOT_FILE)
-        .map(|d| Root::load(&d))
-        .transpose()
+    for dir in find_up(start, ROOT_FILE) {
+        if let Some(root) = Root::load_trusted(dir)? {
+            return Ok(Some(root));
+        }
+    }
+    Ok(None)
 }
 
-/// The repo dir for `start`: the nearest ancestor with `grove.repo.toml`, else (for worktrees
+/// Which rule covers `<dir>/grove.repo.toml`: its root's `trust-repos`. A root speaks only for
+/// its own repos, so `always` doesn't reach configs inside their checkouts.
+pub fn repo_auto_trust(dir: &Path) -> AutoTrust {
+    match find_root(dir) {
+        Ok(Some(root)) if root.contains_repo(dir) => root.file.trust_repos.unwrap_or_default(),
+        Ok(_) => AutoTrust::default(),
+        // The rule is unknown, so assume the strictest.
+        Err(_) => AutoTrust::Never,
+    }
+}
+
+/// The text of `<dir>/grove.repo.toml`, or `None` if it isn't trusted.
+fn read_repo_file(dir: &Path) -> Result<Option<String>> {
+    trust::read(&dir.join(REPO_FILE), Kind::Repo, repo_auto_trust(dir))
+}
+
+/// The nearest ancestor of `start` (inclusive) with a trusted `grove.repo.toml`.
+fn find_repo_up(start: &Path) -> Result<Option<PathBuf>> {
+    for dir in find_up(start, REPO_FILE) {
+        if read_repo_file(dir)?.is_some() {
+            return Ok(Some(dir.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+/// The repo dir for `start`: the nearest ancestor with a trusted `grove.repo.toml`, else (for worktrees
 /// outside the repo dir) the one above the main checkout of the git repo containing `start`.
 pub fn find_repo_dir(start: &Path) -> Result<Option<PathBuf>> {
-    if let Some(dir) = find_up(start, REPO_FILE) {
+    if let Some(dir) = find_repo_up(start)? {
         return Ok(Some(dir));
     }
-    Ok(main_checkout_of(start)?.and_then(|main| find_up(&main, REPO_FILE)))
+    match main_checkout_of(start)? {
+        Some(main) => find_repo_up(&main),
+        None => Ok(None),
+    }
 }
 
 /// The main checkout of the (non-bare) git repo containing `dir`, if any.
@@ -297,7 +361,7 @@ impl Context {
                 }
                 None => None,
             };
-        let cwd_repo_dir = find_repo_dir(cwd).unwrap_or(None);
+        let cwd_repo_dir = find_repo_dir(cwd)?;
         let lookup_root = match &flag_root {
             Some(r) => Some(r.clone()),
             None => find_root(cwd)?,

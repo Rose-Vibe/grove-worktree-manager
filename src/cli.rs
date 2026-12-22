@@ -4,6 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
 
 use crate::plan::{ConfirmMode, Disposition};
+use crate::trust::Level;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,6 +41,14 @@ pub struct GlobalArgs {
     /// Print more detail (repeatable)
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     pub verbose: u8,
+
+    /// How to treat untrusted grove config files, for this run only (`grove trust` saves it)
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub trust: Option<Level>,
+
+    /// Never ask; ignore untrusted grove config files with a warning
+    #[arg(long, global = true)]
+    pub non_interactive: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -63,6 +72,12 @@ pub enum Command {
     /// Manage repo dirs
     #[command(subcommand)]
     Repo(RepoCommand),
+    /// Trust or deny a grove config file, and remember it (asks unless --trust is given)
+    Trust {
+        /// A config file, or a dir holding one
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Claude Code hook entry points
     #[command(subcommand)]
     Hook(HookCommand),

@@ -33,6 +33,8 @@ pub struct RepoFile {
 pub struct RootFile {
     /// Repos dir, relative to the root file's dir.
     pub repos: Option<String>,
+    /// Which of this root's repo files to use without asking.
+    pub trust_repos: Option<AutoTrust>,
     pub repo: Option<RepoSection>,
     pub branch: Option<BranchSection>,
     pub worktree: Option<WorktreeSection>,
@@ -40,6 +42,17 @@ pub struct RootFile {
     pub prune: Option<PruneSection>,
     pub merge: Option<MergeSection>,
     pub hooks: Option<HooksSection>,
+}
+
+/// When a config file is trusted without asking (see [`crate::trust`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoTrust {
+    Always,
+    /// When git doesn't track it.
+    #[default]
+    Untracked,
+    Never,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -103,7 +116,7 @@ pub struct HooksSection {
 }
 
 impl HooksSection {
-    fn list(&self, event: HookEvent) -> Option<&Vec<Hook>> {
+    pub fn list(&self, event: HookEvent) -> Option<&Vec<Hook>> {
         match event {
             HookEvent::BeforeWorktreeCreate => self.before_worktree_create.as_ref(),
             HookEvent::AfterWorktreeCreate => self.after_worktree_create.as_ref(),
@@ -149,13 +162,13 @@ pub enum MergeMode {
     Merge,
 }
 
-fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let text = fs_err::read_to_string(path)?;
-    toml::from_str(&text).map_err(|e| anyhow::anyhow!("invalid {}:\n{e}", path.display()))
+fn parse_toml<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Result<T> {
+    toml::from_str(text).map_err(|e| anyhow::anyhow!("invalid {}:\n{e}", path.display()))
 }
 
-pub fn load_repo_file(path: &Path) -> Result<RepoFile> {
-    let file: RepoFile = read_toml(path)?;
+/// Parses text from [`crate::trust::read`]; `path` is for error messages.
+pub fn parse_repo_file(path: &Path, text: &str) -> Result<RepoFile> {
+    let file: RepoFile = parse_toml(path, text)?;
     if let Some(main) = file.repo.as_ref().and_then(|r| r.main.as_deref()) {
         validate_dir_name(main).with_context(|| format!("repo.main in {}", path.display()))?;
     }
@@ -168,8 +181,9 @@ pub fn load_repo_file(path: &Path) -> Result<RepoFile> {
     Ok(file)
 }
 
-pub fn load_root_file(path: &Path) -> Result<RootFile> {
-    let file: RootFile = read_toml(path)?;
+/// Parses text from [`crate::trust::read`]; `path` is for error messages.
+pub fn parse_root_file(path: &Path, text: &str) -> Result<RootFile> {
+    let file: RootFile = parse_toml(path, text)?;
     if file.repo.as_ref().is_some_and(|r| r.main.is_some()) {
         bail!(
             "`repo.main` is only valid in {REPO_FILE} (found in {})",
@@ -630,6 +644,14 @@ pub fn flatten(settings: &Settings) -> Vec<(String, serde_json::Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_repo_file(path: &Path) -> Result<RepoFile> {
+        parse_repo_file(path, &fs_err::read_to_string(path)?)
+    }
+
+    fn load_root_file(path: &Path) -> Result<RootFile> {
+        parse_root_file(path, &fs_err::read_to_string(path)?)
+    }
 
     fn repo(text: &str) -> RepoFile {
         toml::from_str(text).unwrap()

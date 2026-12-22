@@ -19,7 +19,7 @@ use crate::git::Git;
 use crate::plan::Disposition;
 use crate::remove::{self, Outcome, RemoveOptions};
 use crate::worktree::{LoadOptions, RepoState};
-use crate::{lock, paths, pid, ui, wip};
+use crate::{lock, paths, pid, trust, ui, wip};
 
 /// Branch prefix Claude Code uses for its own worktrees; kept for repos without grove config.
 const FALLBACK_BRANCH_PREFIX: &str = "worktree-";
@@ -56,6 +56,12 @@ pub fn run(cmd: &HookCommand) -> Result<()> {
             _ => remove(&input, &mut log).map(|()| None),
         }
     })();
+    for path in trust::ignored() {
+        log.detail.push(format!(
+            "ignored untrusted {}",
+            trust::escape(&path.to_string_lossy())
+        ));
+    }
     write_log(event, &log, &result);
     if let Some(path) = result? {
         let mut out = std::io::stdout().lock();
@@ -300,24 +306,10 @@ fn cleanup_dir(dir: &Path) {
     write_log("cleanup-dir", &log, &Ok(None));
 }
 
-/// `%LOCALAPPDATA%\grove\hook.log` on Windows; `$XDG_STATE_HOME/grove/hook.log` (default
-/// `~/.local/state`) elsewhere.
-pub fn log_path() -> Option<PathBuf> {
-    let env_dir = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let base = if cfg!(windows) {
-        env_dir("LOCALAPPDATA")?
-    } else {
-        env_dir("XDG_STATE_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".local/state")))?
-    };
-    Some(base.join("grove").join("hook.log"))
-}
-
 fn write_log(event: &str, log: &LogLine, result: &Result<Option<PathBuf>>) {
-    let Some(path) = log_path() else { return };
+    let Some(path) = paths::state_dir().map(|d| d.join("hook.log")) else {
+        return;
+    };
     let outcome = match result {
         Ok(Some(p)) => format!("ok -> {}", p.display()),
         Ok(None) => "ok".into(),

@@ -99,6 +99,23 @@ pub fn name_eq(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// Where grove keeps per-user state: `%LOCALAPPDATA%\grove` on Windows; `$XDG_STATE_HOME/grove`
+/// (default `~/.local/state/grove`) elsewhere.
+pub fn state_dir() -> Option<PathBuf> {
+    // A relative value would resolve inside whatever repo grove runs in.
+    let env_dir = |k: &str| {
+        std::env::var_os(k)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = if cfg!(windows) {
+        env_dir("LOCALAPPDATA")?
+    } else {
+        env_dir("XDG_STATE_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".local/state")))?
+    };
+    Some(base.join("grove"))
+}
+
 /// Windows reports a dir that a process has open, or uses as its cwd, as os error 5, 32 or 33.
 pub fn is_in_use(e: &io::Error) -> bool {
     cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
