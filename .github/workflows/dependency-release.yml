@@ -22,6 +22,7 @@ jobs:
       actions: write # start CI
       contents: write
       pull-requests: write
+      statuses: write
     outputs:
       tag: ${{ steps.merge.outputs.tag }}
     env:
@@ -82,7 +83,8 @@ jobs:
           echo "tag=v$next" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Run CI on the result
+      - id: ci
+        name: Run CI on the result
         if: steps.pr.outputs.number
         timeout-minutes: 60
         env:
@@ -98,10 +100,21 @@ jobs:
               --created ">=$since" --limit 1 --json status,conclusion,url \
               --jq '.[0] // empty | "\(.status) \(.conclusion) \(.url)"')
             case "$run" in
-              "completed success "*) echo "$run"; exit 0 ;;
+              "completed success "*) echo "url=${run##* }" >> "$GITHUB_OUTPUT"; exit 0 ;;
               "completed "*) echo "::error::CI did not pass: $run"; exit 1 ;;
             esac
           done
+
+      # Checks from a manually started run don't count towards the PR's required checks. A commit
+      # status does, so repeat the result as one, under the name the branch rules require.
+      - name: Report the CI result
+        if: steps.pr.outputs.number
+        env:
+          SHA: ${{ steps.bump.outputs.sha }}
+          RUN_URL: ${{ steps.ci.outputs.url }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=success -f context="CI passed" \
+            -f description="Passed in a run started by Dependency release" -f target_url="$RUN_URL"
 
       - id: merge
         name: Approve, merge and tag
