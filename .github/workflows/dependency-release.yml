@@ -1,0 +1,134 @@
+name: Dependency release
+
+# Merges Dependabot's weekly minor-and-patch PR with a minor version bump, then releases it.
+# Everything else, major updates included, waits for a maintainer.
+
+on:
+  schedule:
+    - cron: "0 15 * * 1" # Mondays, some hours after Dependabot (see dependabot.yml)
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dependency-release
+
+jobs:
+  # Holds the write token, so it runs no code from the repo or its dependencies; CI does that.
+  merge:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # start CI
+      contents: write
+      pull-requests: write
+    outputs:
+      tag: ${{ steps.merge.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - id: pr
+        name: Find Dependabot's PR
+        run: |
+          pr=$(gh pr list --state open --base main --author app/dependabot --limit 100 \
+            --json number,headRefName,isCrossRepository --jq '
+              map(select((.isCrossRepository | not)
+                and (.headRefName | startswith("dependabot/cargo/minor-and-patch-"))))
+              | max_by(.number) // empty | "\(.number) \(.headRefName)"')
+          if [ -z "$pr" ]; then
+            echo "::notice::No dependency updates to release"
+            exit 0
+          fi
+          read -r number branch <<< "$pr"
+          other=$(git diff --name-only "origin/main...origin/$branch" | grep -vxE 'Cargo\.(toml|lock)' || true)
+          if [ -n "$other" ]; then
+            echo "::error::#$number changes more than Cargo.toml and Cargo.lock: $other"
+            exit 1
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - id: bump
+        name: Bump the minor version in the PR
+        if: steps.pr.outputs.number
+        env:
+          BRANCH: ${{ steps.pr.outputs.branch }}
+        run: |
+          current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [[ $current =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]
+          next="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
+          if git rev-parse -q --verify "refs/tags/v$next"; then
+            echo "::error::v$next is already tagged; is the version in Cargo.toml on main behind?"
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch "$BRANCH"
+          # `[dependabot skip]` lets Dependabot still update the PR if it doesn't get merged.
+          git merge origin/main -m "Merge main [dependabot skip]"
+          export next
+          perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{next}"/m' Cargo.toml
+          perl -0pi -e 's/(name = "grove-worktree-manager"\nversion = )"[^"]*"/$1"$ENV{next}"/' Cargo.lock
+          # Already bumped if an earlier run failed after this point.
+          if ! git diff --quiet; then
+            git commit -am "Release v$next [dependabot skip]"
+          fi
+          git push origin "HEAD:refs/heads/$BRANCH"
+          echo "tag=v$next" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run CI on the result
+        if: steps.pr.outputs.number
+        timeout-minutes: 60
+        env:
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          SHA: ${{ steps.bump.outputs.sha }}
+        run: |
+          # Pushes made with this token don't start CI, but this does.
+          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run ci.yml --ref "$BRANCH"
+          while true; do
+            sleep 20
+            run=$(gh run list --workflow ci.yml --event workflow_dispatch --commit "$SHA" \
+              --created ">=$since" --limit 1 --json status,conclusion,url \
+              --jq '.[0] // empty | "\(.status) \(.conclusion) \(.url)"')
+            case "$run" in
+              "completed success "*) echo "$run"; exit 0 ;;
+              "completed "*) echo "::error::CI did not pass: $run"; exit 1 ;;
+            esac
+          done
+
+      - id: merge
+        name: Approve, merge and tag
+        if: steps.pr.outputs.number
+        env:
+          NUMBER: ${{ steps.pr.outputs.number }}
+          SHA: ${{ steps.bump.outputs.sha }}
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          gh pr review "$NUMBER" --approve --body "Dependency files only, and CI passed on $SHA."
+          gh pr merge "$NUMBER" --squash --match-head-commit "$SHA" \
+            --subject "Update dependencies and release $TAG (#$NUMBER)" --body ""
+          merged=$(gh pr view "$NUMBER" --json mergeCommit --jq .mergeCommit.oid)
+          git fetch origin main
+          if ! git diff --quiet "$SHA" "$merged"; then
+            echo "::error::$merged differs from the tested $SHA; not releasing it"
+            exit 1
+          fi
+          git tag "$TAG" "$merged"
+          git push origin "refs/tags/$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: merge
+    if: needs.merge.outputs.tag
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.merge.outputs.tag }}

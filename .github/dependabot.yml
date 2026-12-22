@@ -1,0 +1,29 @@
+version: 2
+updates:
+  # The minor-and-patch PR is merged and released by dependency-release.yml, which finds it by
+  # the group's name. Major updates get their own PRs, for a maintainer.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+    # Leaves time for a compromised release to be noticed.
+    cooldown:
+      default-days: 7
+    allow:
+      - dependency-type: all
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  # Always merged by a maintainer: a workflow's own token can't change workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
