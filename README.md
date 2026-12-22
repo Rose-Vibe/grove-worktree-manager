@@ -622,7 +622,7 @@ and take over gradually:
   commit on `main` as `vX.Y.Z` and push the tag. The `Release` workflow checks the tag against
   `Cargo.toml`, runs CI, and publishes a GitHub release with binaries.
 - **Dependencies:** each Monday the `Dependency release` workflow takes Dependabot's PR of minor and
-  patch updates, bumps the minor version in it, runs CI, then merges and releases it. If CI fails,
+  patch updates, bumps the patch version in it, runs CI, then merges and releases it. If CI fails,
   the PR stays open. Major updates and GitHub Actions updates wait for a maintainer.
 
 ## License

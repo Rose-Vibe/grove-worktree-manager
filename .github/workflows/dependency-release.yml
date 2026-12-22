@@ -1,6 +1,6 @@
 name: Dependency release
 
-# Merges Dependabot's weekly minor-and-patch PR with a minor version bump, then releases it.
+# Merges Dependabot's weekly minor-and-patch PR with a patch version bump, then releases it.
 # Everything else, major updates included, waits for a maintainer.
 
 on:
@@ -53,14 +53,14 @@ jobs:
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
       - id: bump
-        name: Bump the minor version in the PR
+        name: Bump the patch version in the PR
         if: steps.pr.outputs.number
         env:
           BRANCH: ${{ steps.pr.outputs.branch }}
         run: |
           current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          [[ $current =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]
-          next="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
+          [[ $current =~ ^([0-9]+\.[0-9]+)\.([0-9]+)$ ]]
+          next="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1))"
           if git rev-parse -q --verify "refs/tags/v$next"; then
             echo "::error::v$next is already tagged; is the version in Cargo.toml on main behind?"
             exit 1
