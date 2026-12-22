@@ -19,6 +19,9 @@ cargo install --locked --git https://github.com/Rose-Vibe/grove-worktree-manager
 
 This puts `grove` in `~/.cargo/bin`. Run the same command again to update.
 
+Or download a binary from the [releases page](https://github.com/Rose-Vibe/grove-worktree-manager/releases)
+and put it on your `PATH`.
+
 ## Layout
 
 ```
@@ -612,6 +615,15 @@ and take over gradually:
 4. Existing branches lack `grove-created`, so grove never auto-deletes them. Check
    `grove ls` and `grove wt prune --dry-run` before the first real prune.
 5. Retire the old tool once nothing depends on it.
+
+## Releasing
+
+- **By hand:** merge a PR that sets the new version in `Cargo.toml` and `Cargo.lock`, then tag that
+  commit on `main` as `vX.Y.Z` and push the tag. The `Release` workflow checks the tag against
+  `Cargo.toml`, runs CI, and publishes a GitHub release with binaries.
+- **Dependencies:** each Monday the `Dependency release` workflow takes Dependabot's PR of minor and
+  patch updates, bumps the minor version in it, runs CI, then merges and releases it. If CI fails,
+  the PR stays open. Major updates and GitHub Actions updates wait for a maintainer.
 
 ## License
 
