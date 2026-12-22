@@ -42,11 +42,13 @@ This puts `grove` in `~/.cargo/bin`. Run the same command again to update.
 
 grove walks up from the current directory (or from `--repo <path>` / `--root <path>`):
 
-- **Repo:** the nearest ancestor containing `grove.repo.toml`. From a foreign worktree, grove
+- **Repo:** the nearest ancestor containing a trusted `grove.repo.toml`. From a foreign worktree, grove
   finds the main checkout through `git rev-parse --git-common-dir` and walks up from there.
-- **Root:** the nearest ancestor containing `grove.root.toml`.
+- **Root:** the nearest ancestor containing a trusted `grove.root.toml`.
 - **Current checkout:** whichever checkout the current directory is in. It is the default target
   of `wt` commands that take an optional name.
+
+Config files that aren't [trusted](#trust) are skipped, and the walk goes on above them.
 
 Repo selection for `wt` commands, first match wins:
 
@@ -64,6 +66,7 @@ hook lists (see [Hooks](#hooks)). Unknown keys are errors.
 ```toml
 # grove.root.toml only
 repos = "repos"                 # repos dir, relative to this file. Default "."
+trust-repos = "untracked"       # "always" | "untracked" | "never"; see Trust. Default "untracked"
 
 # both files
 [repo]
@@ -130,9 +133,54 @@ Key details:
 - **`prune.min-age`**: worktrees younger than this are never pruned. Age comes from
   `<admin dir>\grove-created-at`, or the admin dir's mtime.
 
+## Trust
+
+Config files can run commands (see [Hooks](#hooks)), so a `grove.repo.toml` or `grove.root.toml`
+that came with someone else's repo has no effect until you approve it. grove ignores an untrusted
+file completely, as if it weren't there.
+
+**By default a config file is trusted when git doesn't track it.** That covers files you or grove
+wrote in a repo dir or root. A clone only brings tracked files, so those need approval. If git can't
+tell, the file counts as tracked.
+
+In the root file, `trust-repos` changes this for the repo files of that root's own repo dirs:
+
+| `trust-repos` | Repo files used without asking |
+|---|---|
+| `"always"` | all of them; for a root whose repo configs your team commits |
+| `"untracked"` | those git doesn't track (default) |
+| `"never"` | none, except files grove itself writes |
+
+It doesn't reach config files inside the checkouts, and root files always use the default rule.
+
+For any other file, `wt` and `repo` commands show its hooks and the repo's remotes, then ask:
+
+- **No** (default): ignore this file from now on, whatever it contains.
+- **Yes**: use it, and ask again if its contents change.
+- **Forever**: use it even if its contents change.
+
+Answers are saved per path in `trust.json`, next to [`hook.log`](#claude-code-integration), so a
+renamed or moved repo asks again. A saved No also overrides `trust-repos`.
+
+Without a terminal, with `--non-interactive`, and in read-only commands and Claude Code hooks, grove
+doesn't ask. It warns, prints the command that approves the file, and carries on without it.
+
+```sh
+grove trust [path]                          # show a config file (or a dir's) and ask, even if answered before
+grove trust [path] --trust trust-contents   # save an answer without asking: deny, trust-contents, trust-forever
+grove wt new feat --trust trust-contents    # use untrusted files for this run only; saves nothing
+grove wt new feat --trust deny              # ignore them for this run only
+```
+
+- Approval covers the config file, not the scripts its hooks call. A hook that runs
+  `scripts/setup.sh` runs whatever that script contains at the time.
+- Only git is checked. A config file from an unpacked archive, or from another version control
+  system, counts as untracked and is trusted.
+
 ## Commands
 
-Global flags: `--json`, `--root <path>`, `--repo <name|path>`, `-q`, `-v`.
+Global flags: `--json`, `--root <path>`, `--repo <name|path>`, `--trust <level>`,
+`--non-interactive`, `-q`, `-v`.
 
 Human output goes to stderr. `ls`, `path`, `slot` and the commands that create something print
 their result on stdout, so they compose with `cd` and scripts. `--json` prints one JSON document
@@ -373,6 +421,7 @@ shell = ["powershell", "-NoProfile", "-Command"]
 | `before-repo-remove` | root (or parent) | |
 | `after-repo-remove` | root (or parent) | |
 
+- Hooks run only from [trusted](#trust) config files.
 - **Before** hooks run in order. The first non-zero exit aborts the operation, and later before
   hooks don't run.
 - **After** hooks all run. Failures are reported and grove exits 1, but nothing is undone.
@@ -443,6 +492,9 @@ discovers from `cwd`:
   agent its path.
 
 Its stdout is only the worktree's canonical path; everything else goes to stderr.
+
+It never asks about [untrusted](#trust) config files. It warns, notes them in `hook.log`, and creates
+the worktree without them. The warning tells agents to ask you before approving a file.
 
 Claude Code doesn't lock worktrees a hook creates. So grove creates each one locked with the
 reason `grove pid <P>: claude worktree <session_id>`, where P is the Claude Code process. `prune` then

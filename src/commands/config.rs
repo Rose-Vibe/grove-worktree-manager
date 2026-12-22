@@ -6,8 +6,8 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::cli::GlobalArgs;
-use crate::config::{self, Settings, Source};
-use crate::discover::Context;
+use crate::config::{self, AutoTrust, Settings, Source};
+use crate::discover::{Context, Root};
 use crate::ui;
 
 #[derive(Serialize)]
@@ -23,6 +23,17 @@ struct RepoInfo {
 struct RootInfo {
     config: PathBuf,
     repos_dir: PathBuf,
+    trust_repos: AutoTrust,
+}
+
+impl RootInfo {
+    fn new(root: &Root) -> RootInfo {
+        RootInfo {
+            config: root.config_path.clone(),
+            repos_dir: root.repos_dir.clone(),
+            trust_repos: root.file.trust_repos.unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -46,10 +57,7 @@ pub fn run(ctx: &Context, global: &GlobalArgs) -> Result<()> {
                 worktrees_dir: repo.worktrees_dir.clone(),
                 config: repo.config_path.clone(),
             }),
-            root: repo.root.as_ref().map(|r| RootInfo {
-                config: r.config_path.clone(),
-                repos_dir: r.repos_dir.clone(),
-            }),
+            root: repo.root.as_ref().map(RootInfo::new),
             settings: repo.resolved.settings.clone(),
             sources: repo.resolved.sources.clone(),
             warnings,
@@ -62,10 +70,7 @@ pub fn run(ctx: &Context, global: &GlobalArgs) -> Result<()> {
         let resolved = config::resolve(None, Some(&root.file))?;
         ConfigOutput {
             repo: None,
-            root: Some(RootInfo {
-                config: root.config_path.clone(),
-                repos_dir: root.repos_dir.clone(),
-            }),
+            root: Some(RootInfo::new(root)),
             settings: resolved.settings,
             sources: resolved.sources,
             warnings: Vec::new(),
@@ -93,6 +98,8 @@ pub fn run(ctx: &Context, global: &GlobalArgs) -> Result<()> {
         Some(root) => {
             writeln!(err, "{bold}root{bold:#}  {}", root.repos_dir.display())?;
             writeln!(err, "  config     {}", root.config.display())?;
+            let trust = serde_json::to_value(root.trust_repos)?;
+            writeln!(err, "  trust-repos {trust}")?;
         }
         None => writeln!(err, "{bold}root{bold:#}  (none)")?,
     }

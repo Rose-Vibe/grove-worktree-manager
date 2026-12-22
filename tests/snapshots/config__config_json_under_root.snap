@@ -12,7 +12,8 @@ expression: text
   },
   "root": {
     "config": "[TMP]/work/grove.root.toml",
-    "repos_dir": "[TMP]/work/repos"
+    "repos_dir": "[TMP]/work/repos",
+    "trust_repos": "untracked"
   },
   "settings": {
     "repo": {
