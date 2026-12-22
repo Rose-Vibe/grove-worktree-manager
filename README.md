@@ -9,6 +9,16 @@ to touch anything another process is using, and plugs into Claude Code as its
 grove shells out to the `git` CLI (2.38 or newer; 2.48 or newer for repos that use relative
 worktree paths) and runs on Windows, Linux and macOS.
 
+## Install
+
+Needs Rust 1.89 or newer (`rustup update stable`) and the `git` CLI:
+
+```sh
+cargo install --locked --git https://github.com/Rose-Vibe/grove-worktree-manager
+```
+
+This puts `grove` in `~/.cargo/bin`. Run the same command again to update.
+
 ## Layout
 
 ```
